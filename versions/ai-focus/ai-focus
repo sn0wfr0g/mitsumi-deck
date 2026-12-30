@@ -1,0 +1,720 @@
+#!/usr/bin/env python3
+"""ai-focus — Phase 1 voice check-in body-double loop.
+
+Product name: TBD (Jimi had one; it slipped his mind — not invented here).
+This is an AI companion, never a real person. Phase 1 only:
+timed spoken check-ins through one work block, spoken/text replies,
+a spoken close. NO screen watching, NO screenshots, ever, in this build.
+
+Everything stays on this machine: Kokoro TTS on localhost, local
+Whisper for speech-to-text, state in one JSON file shared by the
+terminal and the optional LAN phone page. The phone page is plain
+HTTP on the home LAN with a random per-run token — never port-forward it.
+"""
+import argparse
+import json
+import os
+import secrets
+import select
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+KOKORO_URL = os.environ.get("AI_KOKORO_URL", "http://127.0.0.1:8880").rstrip("/")
+STATE_PATH = Path(os.environ.get(
+    "AI_FOCUS_STATE",
+    str(Path.home() / ".local/state/ai-focus/state.json")))
+LOG_PATH = STATE_PATH.with_name("sessions.jsonl")
+WHISPER_MODEL = Path(os.environ.get(
+    "AI_FOCUS_WHISPER_MODEL",
+    str(Path.home() / "ai/voice/ggml-base.en.bin")))
+DEFAULT_VOICE = "af_heart"
+DEFAULT_MINUTES = 50
+DEFAULT_CHECKIN = 10
+DEFAULT_PHONE_PORT = 8770
+RECORD_SECONDS = float(os.environ.get("AI_FOCUS_RECORD_SECONDS", "8"))
+
+CHECKIN_LINES = [
+    "Checking in. Still on {task}?",
+    "Hey. How's {task} going?",
+    "Still with me on {task}?",
+    "Quick check. {task} — on it, stuck, or switched?",
+]
+
+
+def lang_code_for(voice):
+    """Kokoro-FastAPI phonemizes by voice prefix unless told otherwise.
+    British voices get British English, everything else American."""
+    return "b" if voice.startswith(("bf_", "bm_")) else "a"
+
+
+# ---------------------------------------------------------------- state
+
+class Session:
+    """One work block. Pure logic + injected clock values (epoch floats),
+    so tests drive it without sleeping."""
+
+    def __init__(self, task, minutes=DEFAULT_MINUTES,
+                 checkin_minutes=DEFAULT_CHECKIN, now=None):
+        self.task = task.strip() or "the thing"
+        self.minutes = float(minutes)
+        self.checkin_minutes = float(checkin_minutes)
+        self.started_at = now if now is not None else time.time()
+        self.status = "running"          # running | paused | done | stopped
+        self.pause_total = 0.0
+        self.paused_since = None
+        self.checkins = []               # {at_elapsed, prompt, reply, source}
+        self.next_checkin_elapsed = self.checkin_minutes * 60
+        self.halfway_announced = False
+        self.micro_until_elapsed = None  # "stuck" 5-minute micro-block
+        self.ended_at = None
+
+    # -- time math ----------------------------------------------------
+    def elapsed(self, now):
+        end = self.paused_since if self.status == "paused" else now
+        if self.status in ("done", "stopped") and self.ended_at:
+            end = self.ended_at
+        return max(0.0, end - self.started_at - self.pause_total)
+
+    def remaining(self, now):
+        return max(0.0, self.minutes * 60 - self.elapsed(now))
+
+    # -- events -------------------------------------------------------
+    def due_events(self, now):
+        """Return list of ('checkin', prompt) / ('close', summary)."""
+        if self.status != "running":
+            return []
+        events = []
+        el = self.elapsed(now)
+        if el >= self.minutes * 60:
+            self.status = "done"
+            self.ended_at = now
+            events.append(("close", self.close_summary(now)))
+            return events
+        if (not self.halfway_announced
+                and el >= self.minutes * 30
+                and self.minutes >= 20):
+            self.halfway_announced = True
+            # halfway rides the next scheduled check-in if one is close;
+            # otherwise it is its own gentle check
+            if self.next_checkin_elapsed - el > 120:
+                events.append(("checkin", self._prompt(
+                    f"Halfway. Still on {self.task}?", el)))
+                return events
+        if el >= self.next_checkin_elapsed:
+            # skip missed slots instead of nagging in a burst
+            while self.next_checkin_elapsed <= el:
+                self.next_checkin_elapsed += self.checkin_minutes * 60
+            idx = len(self.checkins) % len(CHECKIN_LINES)
+            line = CHECKIN_LINES[idx].format(task=self.task)
+            if self.halfway_announced and el >= self.minutes * 30:
+                line = f"Halfway-ish. Still on {self.task}?"
+            events.append(("checkin", self._prompt(line, el)))
+        return events
+
+    def _prompt(self, line, el):
+        self.checkins.append({"at_elapsed": round(el), "prompt": line,
+                              "reply": None, "source": None})
+        return line
+
+    # -- replies ------------------------------------------------------
+    def handle_reply(self, text, now, source="terminal"):
+        """Record a reply; return a short spoken response (or '')."""
+        text = (text or "").strip()
+        if not text:
+            return ""
+        for c in reversed(self.checkins):
+            if c["reply"] is None:
+                c["reply"] = text
+                c["source"] = source
+                break
+        low = text.lower()
+        if low.startswith(("switching to ", "switch to ", "now doing ")):
+            new = text.split(" ", 2)[-1].strip() if " to " in low \
+                else text[len("now doing "):].strip()
+            if new:
+                self.task = new
+                return f"Got it. Now on {new}. I'm here."
+        if "stuck" in low:
+            self.micro_until_elapsed = self.elapsed(now) + 5 * 60
+            return ("Okay. Smallest next physical step, under two minutes. "
+                    "Say it out loud, do just that. Five minute micro-block, "
+                    "I'm right here.")
+        if low in ("back", "on it", "still on it", "yes", "yep", "yeah",
+                   "going", "good", "fine"):
+            return "Good. I'm here."
+        if "done" in low or "finished" in low:
+            return "Nice. Keep going or call the block — your call."
+        return "Heard. I'm here."
+
+    def pause(self, now):
+        if self.status == "running":
+            self.status = "paused"
+            self.paused_since = now
+            return "Paused. I'll be quiet until you're back."
+        return ""
+
+    def resume(self, now):
+        if self.status == "paused":
+            self.pause_total += now - self.paused_since
+            self.paused_since = None
+            self.status = "running"
+            return f"Back on {self.task}. {round(self.remaining(now)/60)} minutes left."
+        return ""
+
+    def stop(self, now):
+        if self.status in ("running", "paused"):
+            if self.status == "paused":
+                self.pause_total += now - self.paused_since
+                self.paused_since = None
+            self.status = "stopped"
+            self.ended_at = now
+            return self.close_summary(now)
+        return ""
+
+    def close_summary(self, now):
+        mins = round(self.elapsed(now) / 60)
+        answered = sum(1 for c in self.checkins if c["reply"])
+        bits = [f"Block closed. {mins} minutes on {self.task}."]
+        if self.checkins:
+            bits.append(f"{answered} of {len(self.checkins)} check-ins answered.")
+        replies = [c["reply"] for c in self.checkins if c["reply"]]
+        if replies:
+            bits.append("You said: " + "; ".join(replies[-3:]) + ".")
+        bits.append("That's counted. The day is counted.")
+        return " ".join(bits)
+
+    # -- (de)serialize --------------------------------------------------
+    def to_dict(self, now=None):
+        now = now if now is not None else time.time()
+        return {
+            "task": self.task, "minutes": self.minutes,
+            "checkin_minutes": self.checkin_minutes,
+            "started_at": self.started_at, "status": self.status,
+            "pause_total": self.pause_total,
+            "paused_since": self.paused_since,
+            "checkins": self.checkins,
+            "next_checkin_elapsed": self.next_checkin_elapsed,
+            "halfway_announced": self.halfway_announced,
+            "ended_at": self.ended_at,
+            "elapsed_seconds": round(self.elapsed(now)),
+            "remaining_seconds": round(self.remaining(now)),
+        }
+
+    @classmethod
+    def from_dict(cls, d):
+        s = cls(d["task"], d["minutes"], d["checkin_minutes"],
+                now=d["started_at"])
+        s.status = d["status"]
+        s.pause_total = d.get("pause_total", 0.0)
+        s.paused_since = d.get("paused_since")
+        s.checkins = d.get("checkins", [])
+        s.next_checkin_elapsed = d.get("next_checkin_elapsed",
+                                       s.checkin_minutes * 60)
+        s.halfway_announced = d.get("halfway_announced", False)
+        s.ended_at = d.get("ended_at")
+        return s
+
+
+_state_lock = threading.Lock()
+
+
+def save_state(session, now=None):
+    STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    data = json.dumps(session.to_dict(now), indent=1)
+    with _state_lock:
+        fd, tmp = tempfile.mkstemp(dir=str(STATE_PATH.parent),
+                                   prefix=".state-", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w") as f:
+                f.write(data)
+            os.replace(tmp, STATE_PATH)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+
+def load_state():
+    try:
+        return Session.from_dict(json.loads(STATE_PATH.read_text()))
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def append_log(session, now):
+    try:
+        LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with open(LOG_PATH, "a") as f:
+            f.write(json.dumps(session.to_dict(now)) + "\n")
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------- voice
+
+def find_player():
+    for name, args in (("pw-play", []), ("paplay", []), ("aplay", ["-q"]),
+                       ("ffplay", ["-nodisp", "-autoexit", "-loglevel",
+                                   "quiet"]), ("mpv", ["--no-video",
+                                                      "--really-quiet"])):
+        path = shutil.which(name)
+        if path:
+            return [path] + args
+    return None
+
+
+def speak(text, voice=DEFAULT_VOICE, enabled=True, opener=None,
+          player=None, runner=subprocess.run):
+    """Speak via local Kokoro. Never raises — a dead TTS must not kill
+    the block; the text is always printed by the caller too."""
+    if not enabled or not text:
+        return False
+    payload = json.dumps({
+        "model": "kokoro", "voice": voice, "input": text,
+        "response_format": "wav", "lang_code": lang_code_for(voice),
+    }).encode()
+    req = urllib.request.Request(
+        KOKORO_URL + "/v1/audio/speech", data=payload,
+        headers={"Content-Type": "application/json"})
+    try:
+        with (opener or urllib.request.urlopen)(req, timeout=30) as r:
+            audio = r.read()
+    except (urllib.error.URLError, OSError, TimeoutError):
+        return False
+    player = player or find_player()
+    if not player:
+        return False
+    fd, wav = tempfile.mkstemp(prefix="ai-focus-", suffix=".wav")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(audio)
+        runner(player + [wav], timeout=120,
+               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True
+    except (OSError, subprocess.SubprocessError):
+        return False
+    finally:
+        try:
+            os.unlink(wav)
+        except OSError:
+            pass
+
+
+def find_whisper():
+    """Locate a whisper.cpp binary. Model is ggml — never converted."""
+    env = os.environ.get("AI_FOCUS_WHISPER_BIN")
+    candidates = [env] if env else []
+    candidates += ["whisper-cli", "whisper-cpp", "whisper"]
+    for name in candidates:
+        if name and shutil.which(name):
+            return shutil.which(name)
+    for p in (Path.home() / "ai/whisper.cpp/build/bin/whisper-cli",
+              Path.home() / "ai/whisper.cpp/main",
+              Path.home() / ".local/bin/whisper-cli"):
+        if p.exists() and os.access(p, os.X_OK):
+            return str(p)
+    return None
+
+
+def transcribe(wav_path, runner=subprocess.run):
+    """Local Whisper STT. Returns text, or raises RuntimeError with a
+    clear, actionable message. Pluggable via AI_FOCUS_STT_CMD template
+    containing {wav} (stdout = transcript)."""
+    template = os.environ.get("AI_FOCUS_STT_CMD")
+    if template:
+        out = runner(template.format(wav=wav_path), shell=True,
+                     capture_output=True, text=True, timeout=120)
+        if out.returncode != 0:
+            raise RuntimeError(f"STT command failed: {out.stderr.strip()[:200]}")
+        return out.stdout.strip()
+    binary = find_whisper()
+    if not binary:
+        raise RuntimeError(
+            "No whisper.cpp binary found (looked for whisper-cli / "
+            "whisper-cpp on PATH and ~/ai/whisper.cpp). Voice replies "
+            "need it; typed replies and phone dictation still work. "
+            "Or set AI_FOCUS_STT_CMD to your own transcriber.")
+    if not WHISPER_MODEL.exists():
+        raise RuntimeError(
+            f"Whisper model not found at {WHISPER_MODEL}. "
+            "Set AI_FOCUS_WHISPER_MODEL to your ggml model path.")
+    out = runner([binary, "-m", str(WHISPER_MODEL), "-f", str(wav_path),
+                  "-nt", "-np"], capture_output=True, text=True,
+                 timeout=180)
+    if out.returncode != 0:
+        raise RuntimeError(f"whisper failed: {out.stderr.strip()[:200]}")
+    return " ".join(out.stdout.split()).strip()
+
+
+def record_wav(seconds=RECORD_SECONDS, runner=subprocess.run):
+    """Record mic to a temp 16kHz mono wav. Raises RuntimeError clearly."""
+    fd, wav = tempfile.mkstemp(prefix="ai-focus-mic-", suffix=".wav")
+    os.close(fd)
+    secs = str(max(1, int(round(seconds))))
+    attempts = []
+    if shutil.which("arecord"):
+        attempts.append(["arecord", "-q", "-f", "S16_LE", "-r", "16000",
+                         "-c", "1", "-d", secs, wav])
+    if shutil.which("pw-record"):
+        attempts.append(["pw-record", "--format", "s16", "--rate", "16000",
+                         "--channels", "1", wav])
+    if shutil.which("ffmpeg"):
+        attempts.append(["ffmpeg", "-y", "-loglevel", "quiet", "-f",
+                         "pulse", "-i", "default", "-t", secs, "-ar",
+                         "16000", "-ac", "1", wav])
+    if not attempts:
+        os.unlink(wav)
+        raise RuntimeError("No mic recorder found (arecord / pw-record / "
+                           "ffmpeg). Typed replies still work.")
+    last = None
+    for cmd in attempts:
+        try:
+            # pw-record has no duration flag everywhere; bound it
+            out = runner(cmd, capture_output=True, text=True,
+                         timeout=float(secs) + 5)
+            if Path(wav).stat().st_size > 1000:
+                return wav
+            last = (out.stderr or "").strip()[:200]
+        except (OSError, subprocess.SubprocessError) as e:
+            last = str(e)
+    try:
+        os.unlink(wav)
+    except OSError:
+        pass
+    raise RuntimeError(f"Recording failed: {last or 'no audio captured'}")
+
+
+def voice_reply(seconds=RECORD_SECONDS):
+    wav = record_wav(seconds)
+    try:
+        return transcribe(wav)
+    finally:
+        try:
+            os.unlink(wav)
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------- phone
+
+PHONE_PAGE = """<!doctype html><meta name=viewport
+content="width=device-width,initial-scale=1"><title>focus block</title>
+<style>body{font-family:system-ui;background:#111;color:#eee;margin:1em}
+.big{font-size:2.2em}button,input{font-size:1.1em;padding:.6em;margin:.2em}
+input{width:90%}</style>
+<h2 id=task>…</h2><div class=big id=timer>…</div><p id=status></p>
+<p id=last></p>
+<input id=reply placeholder="reply — or use your keyboard dictation">
+<button onclick=send()>Send reply</button><br>
+<button onclick=act('back')>Back on it</button>
+<button onclick=act('stuck')>Stuck</button>
+<button onclick=act('pause')>Pause</button>
+<button onclick=act('resume')>Resume</button>
+<button onclick=act('stop')>End block</button>
+<p><small>AI companion check-ins. This page lives on your home network only.</small></p>
+<script>
+const base=location.pathname.replace(/\\/$/,'');
+async function tick(){try{let s=await(await fetch(base+'/state.json')).json();
+task.textContent=s.task;
+let r=Math.max(0,s.remaining_seconds);
+timer.textContent=Math.floor(r/60)+':'+String(r%60).padStart(2,'0')+' left';
+status.textContent=s.status+' · '+Math.floor(s.elapsed_seconds/60)+' min in';
+let c=s.checkins[s.checkins.length-1];
+last.textContent=c?('Last check-in: '+c.prompt+(c.reply?' — you: '+c.reply:'')):'';
+}catch(e){status.textContent='waiting for desktop…';}}
+async function post(p,b){await fetch(base+p,{method:'POST',
+headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});tick();}
+function send(){post('/reply',{text:reply.value});reply.value='';}
+function act(a){post('/action',{action:a});}
+tick();setInterval(tick,2000);
+</script>"""
+
+
+def make_phone_server(session, token, port, on_change=None):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _ok(self, body, ctype="application/json"):
+            data = body if isinstance(body, bytes) else body.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _route(self):
+            parts = [p for p in self.path.split("/") if p]
+            if not parts or not secrets.compare_digest(parts[0], token):
+                self.send_response(404)
+                self.end_headers()
+                return None
+            return parts[1] if len(parts) > 1 else ""
+
+        def do_GET(self):
+            route = self._route()
+            if route is None:
+                return
+            if route == "state.json":
+                self._ok(json.dumps(session.to_dict()))
+            elif route == "":
+                self._ok(PHONE_PAGE, "text/html; charset=utf-8")
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def do_POST(self):
+            route = self._route()
+            if route is None:
+                return
+            try:
+                body = json.loads(self.rfile.read(
+                    int(self.headers.get("Content-Length", 0))) or b"{}")
+            except ValueError:
+                body = {}
+            now = time.time()
+            response = ""
+            if route == "reply":
+                response = session.handle_reply(body.get("text", ""), now,
+                                                source="phone")
+            elif route == "action":
+                action = body.get("action", "")
+                if action == "pause":
+                    response = session.pause(now)
+                elif action == "resume":
+                    response = session.resume(now)
+                elif action == "stop":
+                    response = session.stop(now)
+                elif action in ("back", "stuck"):
+                    response = session.handle_reply(action, now,
+                                                    source="phone")
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            save_state(session, now)
+            if on_change:
+                on_change(response)
+            self._ok(json.dumps({"ok": True, "response": response}))
+
+    return ThreadingHTTPServer(("0.0.0.0", port), Handler)
+
+
+def lan_ip():
+    import socket
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("192.168.1.1", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except OSError:
+        return "127.0.0.1"
+
+
+# ---------------------------------------------------------------- runner
+
+def say(text, voice, enabled):
+    print(text, flush=True)
+    if text and not speak(text, voice, enabled):
+        if enabled:
+            print("  (voice unavailable — Kokoro/player not reachable; "
+                  "text only)", flush=True)
+
+
+def run_block(session, voice=DEFAULT_VOICE, voice_on=True, phone=True,
+              port=DEFAULT_PHONE_PORT, input_fn=None, tick=1.0,
+              now_fn=time.time, sleep_fn=time.sleep, max_ticks=None):
+    save_state(session)
+    server = None
+    if phone:
+        token = secrets.token_urlsafe(18)
+        pending = []
+
+        def on_change(response):
+            if response:
+                pending.append(response)
+
+        try:
+            server = make_phone_server(session, token, port, on_change)
+            threading.Thread(target=server.serve_forever,
+                             daemon=True).start()
+            print(f"Phone (home Wi-Fi only, never port-forward): "
+                  f"http://{lan_ip()}:{server.server_address[1]}/{token}/",
+                  flush=True)
+        except OSError as e:
+            print(f"Phone page unavailable ({e}); terminal only.",
+                  flush=True)
+            pending = []
+    else:
+        pending = []
+
+    say(f"Got it. {session.task}. {round(session.minutes)} minutes, "
+        f"I'll check in every {round(session.checkin_minutes)}. "
+        f"I'm here — an AI in the room, not a person, just company.",
+        voice, voice_on)
+    print("Type a reply any time. Commands: v (voice reply), back, "
+          "stuck, switching to X, pause, resume, status, stop.",
+          flush=True)
+
+    stdin_live = input_fn is None and sys.stdin.isatty()
+    ticks = 0
+    try:
+        while session.status in ("running", "paused"):
+            ticks += 1
+            if max_ticks and ticks > max_ticks:
+                break
+            now = now_fn()
+            for kind, text in session.due_events(now):
+                say(text, voice, voice_on)
+                save_state(session, now)
+                if kind == "close":
+                    append_log(session, now)
+            while pending:
+                say(pending.pop(0), voice, voice_on)
+            line = None
+            if input_fn is not None:
+                line = input_fn()
+            elif stdin_live:
+                ready, _, _ = select.select([sys.stdin], [], [], tick)
+                if ready:
+                    line = sys.stdin.readline()
+                    if line == "":
+                        stdin_live = False
+                        line = None
+                else:
+                    save_state(session, now_fn())
+                    continue
+            else:
+                sleep_fn(tick)
+            if line is None:
+                save_state(session, now_fn())
+                continue
+            line = line.strip()
+            if not line:
+                continue
+            now = now_fn()
+            low = line.lower()
+            if low in ("stop", "quit", "end"):
+                say(session.stop(now), voice, voice_on)
+                append_log(session, now)
+            elif low == "pause":
+                say(session.pause(now), voice, voice_on)
+            elif low == "resume":
+                say(session.resume(now), voice, voice_on)
+            elif low == "status":
+                print(f"{session.task} — {session.status}, "
+                      f"{round(session.elapsed(now)/60)} min in, "
+                      f"{round(session.remaining(now)/60)} left.",
+                      flush=True)
+            elif low == "v":
+                try:
+                    print(f"Listening {round(RECORD_SECONDS)}s…",
+                          flush=True)
+                    heard = voice_reply()
+                    print(f"Heard: {heard}", flush=True)
+                    say(session.handle_reply(heard, now, source="voice"),
+                        voice, voice_on)
+                except RuntimeError as e:
+                    print(f"Voice reply unavailable: {e}", flush=True)
+            else:
+                say(session.handle_reply(line, now), voice, voice_on)
+            save_state(session, now)
+    except KeyboardInterrupt:
+        now = now_fn()
+        say(session.stop(now), voice, voice_on)
+        append_log(session, now)
+    finally:
+        save_state(session)
+        if server:
+            server.shutdown()
+    return session
+
+
+def cmd_check():
+    print("ai-focus check (starts nothing):")
+    try:
+        req = urllib.request.Request(KOKORO_URL + "/v1/audio/voices")
+        with urllib.request.urlopen(req, timeout=5) as r:
+            voices = json.loads(r.read())
+        n = len(voices.get("voices", voices)) \
+            if isinstance(voices, dict) else len(voices)
+        print(f"  Kokoro at {KOKORO_URL}: up, {n} voices")
+    except Exception as e:
+        print(f"  Kokoro at {KOKORO_URL}: NOT reachable ({e}) — "
+              "check-ins will be text-only until it's up")
+    player = find_player()
+    print(f"  Audio player: {player[0] if player else 'NONE FOUND'}")
+    binary = find_whisper()
+    print(f"  Whisper binary: {binary or 'not found (voice replies off; typed/phone replies fine)'}")
+    print(f"  Whisper model: {WHISPER_MODEL} "
+          f"({'present' if WHISPER_MODEL.exists() else 'MISSING'})")
+    rec = next((r for r in ("arecord", "pw-record", "ffmpeg")
+                if shutil.which(r)), None)
+    print(f"  Mic recorder: {rec or 'NONE FOUND'}")
+    print(f"  State file: {STATE_PATH}")
+    s = load_state()
+    print(f"  Last session: {s.task + ' (' + s.status + ')' if s else 'none yet'}")
+    return 0
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(
+        prog="ai-focus",
+        description="Phase 1 voice check-in body-double loop "
+                    "(product name TBD). No screen watching.")
+    p.add_argument("task", nargs="*", help="what you're working on")
+    p.add_argument("--minutes", type=float, default=DEFAULT_MINUTES,
+                   help="block length (25/50/75; default 50)")
+    p.add_argument("--checkin", type=float, default=DEFAULT_CHECKIN,
+                   help="minutes between check-ins (default 10)")
+    p.add_argument("--voice", default=DEFAULT_VOICE,
+                   help="Kokoro voice (default af_heart)")
+    p.add_argument("--no-voice", action="store_true",
+                   help="text only, no spoken check-ins")
+    p.add_argument("--no-phone", action="store_true",
+                   help="no LAN phone page")
+    p.add_argument("--port", type=int, default=DEFAULT_PHONE_PORT)
+    p.add_argument("--check", action="store_true",
+                   help="report Kokoro/player/Whisper/mic state; start nothing")
+    p.add_argument("--status", action="store_true",
+                   help="show the current/last block from the state file")
+    args = p.parse_args(argv)
+
+    if args.check:
+        return cmd_check()
+    if args.status:
+        s = load_state()
+        if not s:
+            print("No session yet.")
+            return 0
+        now = time.time()
+        print(f"{s.task} — {s.status}, {round(s.elapsed(now)/60)} min in, "
+              f"{round(s.remaining(now)/60)} left, "
+              f"{len(s.checkins)} check-ins.")
+        return 0
+
+    task = " ".join(args.task).strip()
+    if not task:
+        try:
+            task = input("What are we doing? ").strip()
+        except EOFError:
+            task = ""
+    session = Session(task, args.minutes, args.checkin)
+    run_block(session, voice=args.voice, voice_on=not args.no_voice,
+              phone=not args.no_phone, port=args.port)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
