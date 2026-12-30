@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""ai-menu2 - thin MiTSUMi launcher. One ENTRIES table drives menu,
+dispatch, filter and help. Tools live outside; this only launches.
+ADHD rules: instant start, one screen, big keys, type to filter,
+nothing hidden, Enter redraws, q quits."""
+import os
+import shutil
+import subprocess
+import sys
+
+HOME = os.path.expanduser("~")
+
+# key, section, label, hint, argv (None = delegate to old deck), keywords
+ENTRIES = [
+    ("1", "PLAY", "Start MiTSUMi", "ai-nike", ["ai-nike"], "start chat tavern"),
+    ("2", "PLAY", "Bedtime", "ai-bedtime", ["ai-bedtime"], "story sleep narrator"),
+    ("3", "PLAY", "Pick a Model", "deck", None, "picker choose model"),
+    ("4", "PLAY", "Load / Switch Model", "ai-load", ["ai-load"], "load switch kobold"),
+    ("5", "PLAY", "Model Guide", "deck", None, "guide tags which"),
+    ("6", "MAKE", "Quick Card", "ai-forge", ["ai-forge"], "forge character card"),
+    ("7", "MAKE", "Deep Card", "ai-makecard", ["ai-makecard"], "makecard character"),
+    ("8", "MAKE", "Card Manager", "ai-innkeeper", ["ai-innkeeper"], "innkeeper cards"),
+    ("g", "MAKE", "Prompt", "ai-prompt", ["ai-prompt"], "prompt generate tags"),
+    ("9", "MAKE", "Fine-Tune", "deck", None, "training unsloth"),
+    ("10", "MODELS", "Import Loose Models", "ai-import", ["ai-import"], "import gguf scan"),
+    ("11", "MODELS", "Check a Model", "ai-load --plan", ["ai-load", "--plan"], "plan vram context"),
+    ("12", "MODELS", "Ollama Models", "ai-models", ["ai-models"], "ollama list"),
+    ("13", "MODELS", "Model Tools", "deck", None, "hogs dupes bench"),
+    ("14", "MACHINE", "Doctor", "deck", None, "diagnose health fix"),
+    ("15", "MACHINE", "Machine", "deck", None, "sound gpu ups network"),
+    ("l", "MACHINE", "Lights", "ai-lights", ["ai-lights", "menu"], "bulb aidot color scene"),
+    ("k", "MACHINE", "Keyboard", "ai-kbd", ["ai-kbd", "menu"], "rgb effects dharma hacker"),
+    ("16", "SYSTEM", "Status", "ai-gpu", ["ai-gpu"], "gpu vram status"),
+    ("17", "SYSTEM", "Services", "deck", None, "start stop ports"),
+    ("18", "SYSTEM", "System Tools", "deck", None, "ports logs containers"),
+    ("19", "SYSTEM", "Backup My Scripts", "deck", None, "backup tarball"),
+    ("20", "SYSTEM", "Stop Everything", "ai-stop", ["ai-stop"], "stop shutdown"),
+]
+SECTIONS = ["PLAY", "MAKE", "MODELS", "MACHINE", "SYSTEM"]
+SECTION_COLOR = {"PLAY": "1;36", "MAKE": "1;35", "MODELS": "1;34",
+                 "MACHINE": "1;33", "SYSTEM": "1;31"}
+
+PLAIN = "--plain" in sys.argv or not sys.stdout.isatty()
+
+def c(code, s):
+    return s if PLAIN else f"\033[{code}m{s}\033[0m"
+
+BANNER = r"""
+ ███╗   ███╗██╗████████╗███████╗██╗   ██╗███╗   ███╗██╗
+ ████╗ ████║██║╚══██╔══╝██╔════╝██║   ██║████╗ ████║██║
+ ██╔████╔██║██║   ██║   ███████╗██║   ██║██╔████╔██║██║
+ ██║╚██╔╝██║██║   ██║   ╚════██║██║   ██║██║╚██╔╝██║██║
+ ██║ ╚═╝ ██║██║   ██║   ███████║╚██████╔╝██║ ╚═╝ ██║██║
+ ╚═╝     ╚═╝╚═╝   ╚═╝   ╚══════╝ ╚═════╝ ╚═╝     ╚═╝╚═╝
+"""
+
+def find(argv):
+    if not argv:
+        return None
+    path = shutil.which(argv[0])
+    if path:
+        return [path] + argv[1:]
+    local = os.path.join(HOME, ".local", "bin", argv[0])
+    if os.path.isfile(local) and os.access(local, os.X_OK):
+        return [local] + argv[1:]
+    return None
+
+def render(filter_text=""):
+    out = [c("1;36", BANNER.rstrip("\n"))]
+    out.append(c("90", "  ░▒▓ k-rad launcher v2 · type number, letter, or filter text · q quit · ? help"))
+    shown = 0
+    for section in SECTIONS:
+        rows = [e for e in ENTRIES if e[1] == section and matches(e, filter_text)]
+        if not rows:
+            continue
+        out.append("")
+        out.append(c(SECTION_COLOR[section], f"  ▓▓ {section} " + "▓" * (44 - len(section))))
+        for key, _s, label, hint, argv, _kw in rows:
+            dot = c("1;32", "●") if argv and find(argv) else \
+                  c("90", "○") if argv else c("1;33", "◇")
+            out.append(f"  {dot} {c('1;95', key.rjust(2))}  {c('1;37', label.ljust(22))} {c('90', hint)}")
+            shown += 1
+    if filter_text and not shown:
+        out.append(c("1;31", f"  no match for '{filter_text}'"))
+    out.append("")
+    out.append(c("90", "  ● ready  ○ not installed  ◇ opens old deck (not yet extracted)"))
+    return "\n".join(out)
+
+def matches(entry, filter_text):
+    if not filter_text:
+        return True
+    key, _s, label, hint, _a, kw = entry
+    hay = f"{key} {label} {hint} {kw}".lower()
+    return all(word in hay for word in filter_text.lower().split())
+
+def launch(entry):
+    key, _s, label, _h, argv, _kw = entry
+    if argv is None:
+        print(c("1;33", f"{label} still lives in the old deck - opening it."))
+        old = find(["ai-menu"])
+        if not old:
+            print(c("1;31", "ai-menu not found."))
+            return
+        subprocess.run(old)
+        return
+    cmd = find(argv)
+    if not cmd:
+        print(c("1;31", f"{argv[0]} is not installed yet - nothing run."))
+        return
+    try:
+        subprocess.run(cmd)
+    except KeyboardInterrupt:
+        pass
+
+def help_text():
+    lines = ["", c("1;36", "  HELP"), ""]
+    lines.append("  number/letter   launch it (1-20, g, l, k - same as always)")
+    lines.append("  any other text  filter the menu (e.g. 'kbd', 'model', 'sleep')")
+    lines.append("  Enter           clear filter / redraw")
+    lines.append("  q               quit")
+    lines.append("")
+    lines.append("  One table drives this menu. Adding a tool = one line.")
+    return "\n".join(lines)
+
+def main():
+    filter_text = ""
+    while True:
+        print("\033[2J\033[H" if not PLAIN else "")
+        print(render(filter_text))
+        try:
+            pick = input(c("1;36", "  MiTSUMi> ")).strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 0
+        low = pick.lower()
+        if low in ("q", "quit", "exit"):
+            return 0
+        if low == "?":
+            print(help_text())
+            input(c("90", "  Enter to go back "))
+            continue
+        if pick == "":
+            filter_text = ""
+            continue
+        entry = next((e for e in ENTRIES if e[0] == low), None)
+        if entry:
+            launch(entry)
+            filter_text = ""
+            continue
+        # filter text: if exactly one match, launch it; else filter view
+        hits = [e for e in ENTRIES if matches(e, pick)]
+        if len(hits) == 1:
+            launch(hits[0])
+            filter_text = ""
+        elif hits:
+            filter_text = pick
+        else:
+            print(c("1;31", f"  ? no match for '{pick}'"))
+            input(c("90", "  Enter "))
+
+if __name__ == "__main__":
+    sys.exit(main())
