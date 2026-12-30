@@ -1,0 +1,1393 @@
+# ---------- UX layer: palette / continue / model memory / attract ----------
+# Inserted into ai-menu as one layer; uses only core helpers and imports
+# already at the top of that file.  Main-menu numbers 0-20 never move:
+# this layer only adds m / c e f h d a around them.
+#
+# Integration assumptions (all looked up in globals() at run time, so a
+# missing layer degrades to a plain "not in this build" line, never a
+# crash):
+#   dispatch_main(c)          parent: runs main action "1".."20"
+#   modes_menu(), run_mode(mode_id), doctor_fix(), profiles_menu(),
+#   downloads_menu(), phone_remote_menu(), black_box_menu(),
+#   restore_points_menu()     sibling layers
+# Individual modes are discovered, in order, from a callable
+# mode_definitions()/list_modes()/get_modes()/load_modes(), a MODES or
+# MODE_DEFINITIONS global, or MODES_FILE json ({"modes": {...}|[...]},
+# a flat id->dict map, or a list).  If none of those yields names, the
+# palette simply offers the Modes screen itself.  REPORTS/MENU/
+# SVC_LABELS may be defined after this layer; they are read from
+# globals() at run time too.
+#
+# Safety, same as the rest of the deck: Enter is always no/back, no
+# shell strings ever (the palette runs registry entries only, never
+# typed commands), a model found in the palette opens its details and
+# is picked/loaded only after separate confirms, service changes are
+# confirmed directed service_change() calls (Kokoro is never toggled),
+# and nothing here deletes, imports, converts, or prunes a model -
+# the prune stays parked, Kokoro is never imported, and Whisper's
+# ggml-base.en.bin is never converted (both are flagged, and refused
+# as chat models, in model details).
+
+_UX_MAIN_FALLBACK = [
+    ("1", "Start MiTSUMi", "ai-nike"), ("2", "Bedtime", "ai-bedtime"),
+    ("3", "Pick a model", "filtered picker"),
+    ("4", "Load / switch model", "ai-load"),
+    ("5", "Model guide", "which model for what"),
+    ("6", "Quick card", "ai-forge"), ("7", "Deep card", "ai-makecard"),
+    ("8", "Card manager", "ai-innkeeper"),
+    ("9", "Fine-tune", "status only"),
+    ("10", "Import loose models", "ai-import"),
+    ("11", "Check a model", "ai-load --plan"),
+    ("12", "Ollama models", "ai-models"),
+    ("13", "Model tools >", "hogs / dupes / bench"),
+    ("14", "Doctor", "one pasteable screen"),
+    ("15", "Machine >", "sound GPU UPS net..."),
+    ("16", "Status", "ai-gpu"),
+    ("17", "Services", "start / stop / verify"),
+    ("18", "System tools >", "ports logs containers"),
+    ("19", "Backup my scripts", "dated tarball"),
+    ("20", "Stop everything", "ai-stop, then probe"),
+]
+_UX_MAIN_WORDS = {
+    "1": ("start nike launch chat tavern", ("start", "nike")),
+    "2": ("bedtime story sleep narrator", ("bedtime", "sleep")),
+    "3": ("picker pick choose model", ("picker", "pick")),
+    "4": ("load switch kobold model", ("load",)),
+    "5": ("guide which model tags", ("guide",)),
+    "6": ("forge quick card character", ("forge",)),
+    "7": ("makecard deep card character", ("makecard",)),
+    "8": ("innkeeper card manager", ("innkeeper",)),
+    "9": ("fine tune training unsloth status", ("finetune",)),
+    "10": ("import loose gguf scan", ("import",)),
+    "11": ("plan check vram context model", ("plan",)),
+    "12": ("ollama models list", ()),
+    "13": ("model tools hogs dupes bench", ()),
+    "14": ("doctor diagnose health pasteable read-only", ("doctor",)),
+    "15": ("machine sound gpu ups network", ("machine",)),
+    "16": ("status ai-gpu vram", ("status",)),
+    "17": ("services start stop ports", ("services",)),
+    "18": ("system tools ports logs containers", ("system",)),
+    "19": ("backup scripts tarball", ("backup",)),
+    "20": ("stop everything shutdown services", ("stop-all",)),
+}
+# Direct screens that are not already a main number.  kind: nav stays
+# fitted, report may pop out through run_report, action is inline with
+# a pause.  fn is a NAME resolved in globals() when run, so sibling
+# layers can arrive (or not) without touching this table.
+_UX_ACTIONS = [
+    ("sound", "Sound", "real sink first", "action", "fix_sound",
+     "sound audio mute sink pipewire volume speaker", ("sound", "audio", "mute")),
+    ("bluetooth", "Bluetooth + mic", "read-only + test", "action",
+     "bluetooth_mic", "bluetooth mic microphone headset", ("bluetooth", "mic")),
+    ("gpu", "GPU", "cap / free the card", "nav", "gpu_menu",
+     "gpu vram cap watts free card nvidia", ("gpu", "vram")),
+    ("ups", "UPS", "cyberpower / NUT", "action", "ups_menu",
+     "ups battery nut cyberpower power", ("ups", "battery")),
+    ("displays", "Displays", "read-only", "report:displays", "displays",
+     "displays monitors screens resolution", ("displays", "monitors")),
+    ("night", "Night mode", "dim + undo", "action", "night_mode",
+     "night dim brightness dark", ("night", "dim")),
+    ("desktop-rescue", "Desktop rescue", "plasma / backup / tz", "nav",
+     "desktop_rescue", "desktop rescue plasma panels taskbar timezone",
+     ("rescue", "plasma")),
+    ("dont-sleep", "Don't sleep", "keep-awake toggle", "action",
+     "dont_sleep", "keep awake inhibit sleep suspend", ("awake", "inhibit")),
+    ("network", "Network", "IP / DNS / egress", "report:network", "network",
+     "network ip dns egress wifi", ("network", "dns")),
+    ("speed-test", "Speed test + egress", "bounded", "action", "speed_test",
+     "speed test bandwidth egress", ("speed",)),
+    ("disk-health", "Disk health", "SMART", "action", "disk_health",
+     "disk health smart ssd nvme", ("smart",)),
+    ("port-map", "Port map", "who listens where", "report:port-map",
+     "port_map", "ports listening sockets ss", ("ports",)),
+    ("updates", "Updates", "check only", "report:updates", "updates",
+     "updates rpm-ostree flatpak", ("updates",)),
+    ("snapshot", "Snapshot / rollback", "list + pin", "action", "snapshot",
+     "snapshot rollback deployment pin", ("snapshot", "rollback")),
+    ("logs", "Logs", "journal errors", "report:logs", "logs",
+     "logs journal errors", ("logs", "journal")),
+    ("what-crashed", "What crashed", "OOM / segfaults",
+     "report:what-crashed", "what_crashed", "crashed oom segfault coredump",
+     ("crashed", "oom")),
+    ("containers", "Containers", "podman, no volumes", "action",
+     "containers", "containers podman kokoro", ("containers", "podman")),
+    ("display", "Display / output", "auto full classic pop-out", "nav",
+     "display_menu", "display output popout inline classic fitted",
+     ("display", "popout")),
+    ("benchmark", "Benchmark loaded model", "one short generation",
+     "action", "benchmark", "benchmark tokens speed tok/s", ("bench",)),
+    ("disk-hogs", "Disk hogs", "report only", "report:disk-hogs",
+     "disk_hogs", "disk hogs space big folders", ("hogs", "space")),
+    ("duplicate-models", "Duplicate models", "report only, parked",
+     "report:dupes", "duplicate_models",
+     "duplicate models dupes copies report parked", ("dupes", "duplicates")),
+    ("fix", "Doctor fix", "guided fixes, confirmed", "nav", "doctor_fix",
+     "fix doctor repair broken guided", ("fix",)),
+    ("modes", "Modes", "one-tap setups", "nav", "modes_menu",
+     "modes setups presets rp bedtime game", ("modes",)),
+    ("profiles", "Profiles", "saved setups", "nav", "profiles_menu",
+     "profiles saved setups", ("profiles",)),
+    ("downloads", "Downloads", "model downloads", "nav", "downloads_menu",
+     "downloads huggingface hf models", ("downloads", "hf")),
+    ("phone-remote", "Phone remote", "control from the phone", "nav",
+     "phone_remote_menu", "phone remote qr mobile", ("phone", "remote")),
+    ("black-box", "Black box", "what the deck did", "nav", "black_box_menu",
+     "black box history events undo log", ("blackbox", "undo", "history")),
+    ("restore-points", "Restore points", "config snapshots", "nav",
+     "restore_points_menu", "restore points config backup undo",
+     ("restore",)),
+    ("continue", "Continue", "pick up where you left off", "nav",
+     "continue_menu", "continue resume last recent", ("continue", "resume")),
+    ("model-memory", "Model memory", "favorites notes ratings", "nav",
+     "model_memory_menu", "model memory favorites notes ratings weird",
+     ("memory", "favorites", "ratings")),
+    ("attract", "Attract", "BBS screensaver", "nav", "attract_mode",
+     "attract screensaver bbs axolotl", ("attract", "screensaver")),
+    ("help", "Help", "keys", "nav", "help_screen",
+     "help keys shortcuts", ("help", "keys")),
+    ("extras", "Extras", "all the new screens", "nav", "extras_menu",
+     "extras more screens", ("extras",)),
+]
+_UX_KIND_ORDER = {"main": 0, "action": 0, "nav": 0, "report": 0,
+                  "mode": 1, "service": 2, "model": 3}
+
+def _ux_text(value, limit=120):
+    """One printable line: control/ANSI bytes out, whitespace folded."""
+    s = _ESC_RE.sub("", str(value if value is not None else ""))
+    s = "".join(c if c >= " " else " " for c in s)
+    return " ".join(s.split())[:limit]
+
+def _ux_copy(value):
+    try:
+        return json.loads(json.dumps(value))
+    except Exception:
+        return dict(value) if isinstance(value, dict) else value
+
+def _ux_other(name):
+    fn = globals().get(name)
+    return fn if callable(fn) else None
+
+def _ux_missing(label):
+    leave_alt()
+    print("%s is not in this build yet - nothing run." % label)
+    pause()
+    return False
+
+def _ux_date(path):
+    try:
+        return datetime.datetime.fromtimestamp(
+            os.path.getmtime(path)).strftime("%Y-%m-%d")
+    except OSError:
+        return ""
+
+# ---- discovering sibling-layer names (modes / profiles), defensively ----
+def _ux_named(data, key):
+    """[(id, label, hint)] from the shapes a modes/profiles layer might
+    plausibly return or save.  Unknown shapes yield [], never a guess."""
+    if isinstance(data, dict) and isinstance(data.get(key), (dict, list)):
+        data = data[key]
+    out, seen = [], set()
+    rows = []
+    if isinstance(data, dict):
+        rows = [(k, v) for k, v in data.items()]
+    elif isinstance(data, (list, tuple)):
+        rows = [(None, v) for v in data]
+    for key_id, value in rows:
+        if isinstance(value, dict):
+            ident = value.get("id") or value.get("name") or key_id
+            label = value.get("label") or value.get("title") \
+                or value.get("name") or ident
+            hint = value.get("hint") or value.get("description") or ""
+        elif isinstance(value, (list, tuple)) and value:
+            ident = key_id or value[0]
+            label = value[1] if len(value) > 1 else ident
+            hint = value[2] if len(value) > 2 else ""
+        elif isinstance(value, str):
+            ident, label, hint = (key_id or value), (value if key_id else value), ""
+        else:
+            continue
+        ident = _ux_text(ident, 80)
+        if not ident or ident in seen or ident in ("version", key):
+            continue
+        seen.add(ident)
+        out.append((ident, _ux_text(label, 60) or ident, _ux_text(hint, 60)))
+    return out
+
+def _ux_modes():
+    for name in ("mode_definitions", "list_modes", "get_modes", "load_modes"):
+        fn = _ux_other(name)
+        if fn:
+            try:
+                found = _ux_named(fn(), "modes")
+            except Exception:
+                found = []
+            if found:
+                return found
+    for name in ("MODES", "MODE_DEFINITIONS"):
+        found = _ux_named(globals().get(name), "modes")
+        if found:
+            return found
+    return _ux_named(load_json(MODES_FILE, {}), "modes")
+
+def _ux_profiles():
+    for name in ("list_profiles", "get_profiles", "load_profiles"):
+        fn = _ux_other(name)
+        if fn:
+            try:
+                found = _ux_named(fn(), "profiles")
+            except Exception:
+                found = []
+            if found:
+                return found
+    return _ux_named(load_json(PROFILES_FILE, {}), "profiles")
+
+# ---- registry / palette ----
+def action_registry():
+    """Every deck action the palette may run: main 1-20 (stable), the
+    direct utility/new screens, discovered modes, and services.  Models
+    are added by palette_search (they are data, not actions).  Entries
+    are plain dicts: id, label, hint, kind, keywords, aliases, plus
+    main/fn/mode/service as the kind needs."""
+    entries = []
+    menu = globals().get("MENU")
+    mains = []
+    if isinstance(menu, (list, tuple)):
+        for section in menu:
+            try:
+                mains += [(str(n), str(label), str(cmd))
+                          for n, label, cmd in section[1]]
+            except Exception:
+                mains = []
+                break
+    if [m[0] for m in mains] != [str(i) for i in range(1, 21)]:
+        mains = _UX_MAIN_FALLBACK
+    for n, label, cmd in mains:
+        words, aliases = _UX_MAIN_WORDS.get(n, ("", ()))
+        entries.append({"id": "main:" + n, "label": label,
+                        "hint": "%s  %s" % (n, cmd), "kind": "main",
+                        "main": n, "keywords": words + " " + cmd,
+                        "aliases": list(aliases)})
+    for ident, label, hint, kind, fn, words, aliases in _UX_ACTIONS:
+        entry = {"id": "action:" + ident, "label": label, "hint": hint,
+                 "kind": "report" if kind.startswith("report:") else kind,
+                 "fn": fn, "keywords": words, "aliases": list(aliases)}
+        if kind.startswith("report:"):
+            entry["report"] = kind.split(":", 1)[1]
+        entries.append(entry)
+    for mode_id, label, hint in _ux_modes():
+        entries.append({"id": "mode:" + mode_id, "label": "Mode: " + label,
+                        "hint": hint or "mode", "kind": "mode",
+                        "mode": mode_id,
+                        "keywords": "mode setup " + mode_id + " " + label,
+                        "aliases": []})
+    labels = globals().get("SVC_LABELS") or [
+        ("kobold", "KoboldCpp", 5001), ("tavern", "SillyTavern", 8000),
+        ("kokoro", "Kokoro", 8880), ("ollama", "Ollama", 11434),
+        ("innkeeper", "Innkeeper", 48912)]
+    for row in labels:
+        try:
+            key, label, port = str(row[0]), str(row[1]), row[2]
+        except Exception:
+            continue
+        entries.append({"id": "service:" + key, "label": label,
+                        "hint": "service %s" % port, "kind": "service",
+                        "service": key, "port": port,
+                        "keywords": "service start stop restart " + key,
+                        "aliases": [key]})
+    return entries
+
+def _ux_model_entry(model, memory=None):
+    flags = model_memory_flags(model, memory)
+    hint = "%d ctx  %.2f GiB" % (int(model.get("ctx") or 0),
+                                 (model.get("size_bytes") or 0) / 1024**3)
+    if flags:
+        hint += "  " + flags
+    copies = " ".join(str(c) for c in model.get("copies", []) or [])
+    return {"id": "model:" + str(model.get("rel", "")),
+            "label": str(model.get("rel", "")), "hint": hint,
+            "kind": "model", "model": model,
+            "keywords": "model gguf " + str(model.get("name", "")) + " " + copies,
+            "aliases": []}
+
+def _ux_models():
+    try:
+        rows = get_models()
+    except Exception:
+        rows = []
+    return [m for m in rows or [] if isinstance(m, dict) and m.get("rel")]
+
+def _ux_favorite_ids(state=None):
+    state = load_deck_state() if state is None else state
+    out = []
+    for x in state.get("favorites", []) if isinstance(state, dict) else []:
+        ident = x.get("id") if isinstance(x, dict) else x
+        if isinstance(ident, str) and ident and ident not in out:
+            out.append(ident)
+    return out
+
+def _ux_recent_ids(state=None):
+    state = load_deck_state() if state is None else state
+    out = []
+    for x in state.get("recents", []) if isinstance(state, dict) else []:
+        ident = x.get("id") if isinstance(x, dict) else x
+        if isinstance(ident, str) and ident and ident not in out:
+            out.append(ident)
+    return out
+
+def _ux_resolve(ident, registry=None, models=None, memory=None):
+    registry = action_registry() if registry is None else registry
+    for entry in registry:
+        if entry["id"] == ident:
+            return entry
+    if isinstance(ident, str) and ident.startswith("model:"):
+        rel = ident[6:]
+        for m in _ux_models() if models is None else models:
+            if rel == m.get("rel") or rel in (m.get("copies") or []):
+                return _ux_model_entry(m, memory)
+    return None
+
+def _ux_subseq_gaps(needle, hay):
+    """Gaps inside the tightest greedy subsequence match, or None."""
+    pos, first, last = 0, None, None
+    for c in needle:
+        found = hay.find(c, pos)
+        if found < 0:
+            return None
+        first = found if first is None else first
+        last, pos = found, found + 1
+    return (last - first + 1 - len(needle)) if needle else 0
+
+def _ux_token_score(token, entry):
+    label = entry["label"].lower()
+    aliases = [str(a).lower() for a in entry.get("aliases", [])]
+    words = (entry.get("keywords", "") + " " + entry.get("hint", "")).lower()
+    hay = label + " " + " ".join(aliases) + " " + words + " " + entry["id"].lower()
+    scores = [0]
+    if token == label:
+        scores.append(1000)
+    if token in aliases:
+        scores.append(950)
+    if label.startswith(token):
+        scores.append(830)
+    if any(a.startswith(token) for a in aliases):
+        scores.append(790)
+    pos = label.find(token)
+    if pos >= 0:
+        scores.append(660 - min(pos, 60) * 2
+                      + (60 if pos == 0 or not label[pos - 1].isalnum() else 0))
+    if token in words.split():
+        scores.append(470)
+    elif token in words:
+        scores.append(420)
+    if token in hay:
+        scores.append(380)
+    gaps = _ux_subseq_gaps(token, label)
+    if gaps is not None:
+        scores.append(max(120, 300 - gaps * 4))
+    gaps = _ux_subseq_gaps(token, hay)
+    if gaps is not None:
+        scores.append(max(60, 170 - gaps * 2))
+    return max(scores)
+
+def palette_search(query):
+    """Ranked registry+model entries for query.  A leading / is just
+    punctuation (/sound, /doctor).  Every token must match by exact /
+    prefix / substring / subsequence; typed text is only ever a search,
+    never a command.  An empty query is favorites, then recents.
+    Ordering is deterministic, so a number keeps meaning one thing."""
+    query = _ux_text(query, 200)
+    if query.startswith("/"):
+        query = query[1:].strip()
+    state, memory = load_deck_state(), load_model_memory()
+    registry, models = action_registry(), _ux_models()
+    favorites, recents = _ux_favorite_ids(state), _ux_recent_ids(state)
+    if not query:
+        out, seen = [], set()
+        # Deck favorites first, then model-memory favorites the deck
+        # list somehow missed, then recents.  Stale ids just drop out.
+        fav_models = ["model:" + m["rel"] for m in models
+                      if _ux_memory_entry(memory, m).get("favorite")]
+        for source, ids in (("favorite", favorites + fav_models),
+                            ("recent", recents)):
+            for ident in ids:
+                entry = _ux_resolve(ident, registry, models, memory)
+                if entry and entry["id"] not in seen:
+                    entry = dict(entry, source=source, score=0)
+                    seen.add(entry["id"]); out.append(entry)
+        return out
+    tokens = query.lower().split()
+    pool = registry + [_ux_model_entry(m, memory) for m in models]
+    out = []
+    for entry in pool:
+        scores = [_ux_token_score(t, entry) for t in tokens]
+        if not scores or min(scores) < 100:   # weak subsequence noise
+            continue
+        score = sum(scores) // len(scores)
+        if query.lower() in entry["label"].lower():
+            score += 120
+        if entry["id"] in favorites:
+            score += 25
+        if entry["id"] in recents:
+            score += 15
+        out.append(dict(entry, score=score))
+    out.sort(key=lambda e: (-e["score"], _UX_KIND_ORDER.get(e["kind"], 9),
+                            e["label"].lower(), e["id"]))
+    return out[:40]
+
+def _ux_toggle_favorite(entry):
+    state = load_deck_state()
+    raw = state.get("favorites", [])
+    raw = list(raw) if isinstance(raw, list) else []
+    if entry["id"] in _ux_favorite_ids(state):
+        raw = [x for x in raw
+               if (x.get("id") if isinstance(x, dict) else x) != entry["id"]]
+        now = False
+    else:
+        raw.append(entry["id"]); now = True
+    state["favorites"] = raw[-60:]
+    save_deck_state(state)
+    if entry.get("kind") == "model" and isinstance(entry.get("model"), dict):
+        try:
+            update_model_memory(entry["model"], favorite=now)
+        except ValueError:
+            pass
+    return now
+
+def _ux_service_action(entry):
+    leave_alt()
+    key, label = entry["service"], entry["label"]
+    print("%s - service %s" % (label, entry.get("port", "")))
+    if key == "kokoro":
+        print(ST.dim("Directed podman start/stop, never a blind toggle."))
+    if key == "ollama":
+        print("Ollama has no known launcher here; the deck can only "
+              "unload its models.")
+        print(" %s unload models   %s services screen   b back"
+              % (ST.num("1"), ST.num("2")))
+        choices = {"1": "stop", "2": "menu"}
+    else:
+        print(" %s start   %s stop   %s services screen   b back"
+              % (ST.num("1"), ST.num("2"), ST.num("3")))
+        choices = {"1": "start", "2": "stop", "3": "menu"}
+    action = choices.get(ask("> ").lower())
+    if action is None:
+        return False
+    if action == "menu":
+        fn = _ux_other("services_menu")
+        if not fn:
+            return _ux_missing("Services")
+        fn()
+        return True
+    if not confirm("%s %s?" % ("Unload" if key == "ollama"
+                               else action.capitalize(), label)):
+        print("Left as-is.")
+        return False
+    ok, detail = service_change(key, action)
+    print("%s: %s" % ("ok" if ok else "not verified", detail))
+    pause()
+    return True
+
+def _ux_invoke_inner(entry):
+    kind = entry.get("kind")
+    if kind == "main":
+        fn = _ux_other("dispatch_main")
+        if not fn:
+            return _ux_missing("Main action %s (%s)"
+                               % (entry.get("main"), entry["label"]))
+        fn(str(entry["main"]))
+        return True
+    if kind == "mode":
+        fn = _ux_other("run_mode")
+        if not fn:
+            return _ux_missing(entry["label"])
+        leave_alt()
+        if not confirm("Run %s? It may switch models or services."
+                       % entry["label"]):
+            print("Left as-is.")
+            return False
+        fn(entry["mode"])
+        return True
+    if kind == "service":
+        return _ux_service_action(entry)
+    if kind == "model":
+        model_details(entry["model"])
+        return True
+    fn = _ux_other(entry.get("fn", ""))
+    if not fn:
+        return _ux_missing(entry["label"])
+    if kind == "report":
+        reports = globals().get("REPORTS")
+        if isinstance(reports, dict) and entry.get("report") in reports:
+            run_report(entry["report"], fn)
+        else:
+            leave_alt(); fn(); pause()
+    elif kind == "nav":
+        fn()
+    else:
+        leave_alt(); fn(); pause()
+    return True
+
+def _ux_invoke(entry):
+    before = load_deck_state().get("last_action")
+    acted = _ux_invoke_inner(entry)
+    # Meta-navigation is not a thing to "continue" or put in recents.
+    if acted and entry["id"] not in ("action:continue", "action:extras",
+                                     "action:help"):
+        after = load_deck_state().get("last_action")
+        # dispatch_main / a sibling may have recorded this already;
+        # one black-box event per tap is plenty.
+        if after == before or not isinstance(after, dict) \
+                or after.get("id") != entry["id"]:
+            record_action(entry["id"], entry["label"])
+    return acted
+
+def _ux_palette_body(query, results, w):
+    favorites = _ux_favorite_ids()
+    body = [ST.dim("  %s" % ("search: " + query if query
+                             else "favorites, then recents"))]
+    if not results:
+        body.append("  No matches." if query else
+                    "  Nothing saved yet - type a search, *n favorites a row.")
+        body.append(ST.dim("  The palette only runs deck actions, modes, "
+                           "services and models - never typed commands."))
+    for i, entry in enumerate(results):
+        mark = "*" if entry["id"] in favorites else " "
+        hint = entry.get("hint", "")
+        if entry.get("source"):
+            hint = (entry["source"] + "  " + hint).strip()
+        label_w = max(12, min(44, w - 34))
+        body.append(clip_visible("%s %s %s %s" % (
+            ST.num("%3d" % (i + 1)), mark,
+            ST.row(i, "%-*s" % (label_w, trunc(entry["label"], label_w))),
+            ST.dim("%s  %s" % (entry["kind"], hint))), w))
+    return body
+
+def palette(query=""):
+    """Command palette.  Type words to search, a number to run that
+    row, *n to favorite/unfavorite it, /words works too, Enter/b back.
+    The list for one query never reorders under your fingers."""
+    query = _ux_text(query, 200)
+    if query.startswith("/"):
+        query = query[1:].strip()
+    results, page, message = palette_search(query), 0, ""
+    while True:
+        if fitted_enabled():
+            def build(c, r, query=query, results=results,
+                      page=page, message=message):
+                w = min(c - 1, 96)
+                return assemble_screen(
+                    banner_lines(False, w) + [section_bar("PALETTE", w)],
+                    _ux_palette_body(query, results, w),
+                    ST.dim(message or "  words search  n run  *n favorite  b back"),
+                    c, r, page, content_w=w)
+            c, meta = fitted_ask(build, "/ ")
+            if c.lower() in ("n", "p") and meta.get("pages", 1) > 1:
+                page = min(meta["pages"] - 1, meta["page"] + 1) \
+                    if c.lower() == "n" else max(0, meta["page"] - 1)
+                message = ""; continue
+        else:
+            print()
+            print(section_bar("PALETTE"))
+            print("\n".join(_ux_palette_body(query, results,
+                                             min(width(), 96))))
+            if message:
+                print(message)
+            print(ST.dim("  words search  number run  *n favorite  b back"))
+            c = ask("/ ")
+        message = ""
+        c = c.strip()
+        if c.lower() in ("", "b", "q", "0"):
+            return None
+        if re.fullmatch(r"\*\d+", c):
+            n = int(c[1:])
+            if 1 <= n <= len(results):
+                now = _ux_toggle_favorite(results[n - 1])
+                message = "%s %s." % ("Favorited" if now else "Unfavorited",
+                                      trunc(results[n - 1]["label"], 50))
+            else:
+                message = "No such number."
+            continue
+        if c.isdigit():
+            n = int(c)
+            if 1 <= n <= len(results):
+                _ux_invoke(results[n - 1])
+                return results[n - 1]
+            message = "No such number."
+            continue
+        query = c[1:].strip() if c.startswith("/") else c
+        results, page = palette_search(query), 0
+
+# ---- model memory ----
+def _ux_memory_raw():
+    """(data, ok).  A corrupt file is ok=False and is never overwritten
+    from here - notes are worth more than tidiness."""
+    if not os.path.isfile(MODEL_MEMORY_FILE):
+        return {"version": 1, "models": {}}, True
+    try:
+        with open(MODEL_MEMORY_FILE) as f:
+            data = json.load(f)
+    except Exception:
+        return {"version": 1, "models": {}}, False
+    if not isinstance(data, dict):
+        return {"version": 1, "models": {}}, False
+    if "models" not in data:
+        data["models"] = {}
+    if not isinstance(data["models"], dict):
+        return {"version": 1, "models": {}}, False
+    data.setdefault("version", 1)
+    return data, True
+
+def load_model_memory():
+    return _ux_memory_raw()[0]
+
+def _ux_model_aliases(model):
+    out = []
+    for x in [model.get("rel")] + list(model.get("copies") or []):
+        if isinstance(x, str) and x and x not in out:
+            out.append(x)
+    return out
+
+def _ux_model_inode(model):
+    inode = model.get("inode", model.get("ino", model.get("st_ino")))
+    dev = model.get("dev", model.get("st_dev"))
+    if isinstance(inode, bool) or isinstance(dev, bool):
+        return None, None
+    try:
+        return (int(inode), int(dev)) if inode is not None \
+            and dev is not None else (None, None)
+    except (TypeError, ValueError):
+        return None, None
+
+def _ux_memory_match(data, model):
+    """(key, entry) or (None, None).  Inode+dev when the model list
+    carries them, else any rel/copy alias, else - cautiously, and only
+    when unambiguous - same name and same byte size."""
+    entries = data.get("models", {}) if isinstance(data, dict) else {}
+    inode, dev = _ux_model_inode(model)
+    aliases = set(_ux_model_aliases(model))
+    rows = [(k, v) for k, v in entries.items() if isinstance(v, dict)]
+    if inode is not None:
+        for key, entry in rows:
+            if entry.get("inode") == inode and entry.get("dev") == dev:
+                return key, entry
+    for key, entry in rows:
+        known = set(x for x in [entry.get("rel")]
+                    + list(entry.get("aliases") or []) if isinstance(x, str))
+        if aliases & known or key == "rel:" + str(model.get("rel", "")):
+            return key, entry
+    size, name = model.get("size_bytes"), model.get("name")
+    if name and isinstance(size, int) and size > 0:
+        found = [(k, v) for k, v in rows
+                 if v.get("name") == name and v.get("size_bytes") == size]
+        if len(found) == 1:
+            return found[0]
+    return None, None
+
+def _ux_memory_entry(data, model):
+    _key, entry = _ux_memory_match(data, model)
+    out = {"favorite": False, "note": "", "rating": None, "weird": False,
+           "last_picked": None, "last_loaded": None,
+           "rel": model.get("rel"), "name": model.get("name"),
+           "aliases": _ux_model_aliases(model)}
+    if entry:
+        out.update(_ux_copy(entry))
+    return out
+
+def model_memory_entry(model):
+    """This model's remembered fields (defaults if none); saves nothing."""
+    return _ux_memory_entry(load_model_memory(), model)
+
+_UX_MEMORY_FIELDS = ("favorite", "note", "rating", "weird",
+                     "last_picked", "last_loaded")
+
+def update_model_memory(model, **changes):
+    """Validated, atomic, private update; unknown fields already in
+    the file (top level and per model) are preserved.  Returns the
+    entry, or None if the file is corrupt / could not be saved.
+    Bad values raise ValueError and change nothing."""
+    unknown = [k for k in changes if k not in _UX_MEMORY_FIELDS]
+    if unknown:
+        raise ValueError("unknown model-memory field(s): " + ", ".join(unknown))
+    clean = {}
+    for key, value in changes.items():
+        if key in ("favorite", "weird"):
+            if not isinstance(value, bool):
+                raise ValueError("%s must be true or false" % key)
+            clean[key] = value
+        elif key == "rating":
+            if value is not None and (isinstance(value, bool)
+                                      or not isinstance(value, int)
+                                      or not 1 <= value <= 5):
+                raise ValueError("rating must be 1-5 or None")
+            clean[key] = value
+        elif key == "note":
+            if not isinstance(value, str):
+                raise ValueError("note must be text")
+            clean[key] = _ux_text(value, 500)
+        else:
+            if value is not None and not isinstance(value, str):
+                raise ValueError("%s must be a timestamp or None" % key)
+            clean[key] = _ux_text(value, 60) if value else None
+    data, ok = _ux_memory_raw()
+    if not ok:
+        return None
+    key, entry = _ux_memory_match(data, model)
+    inode, dev = _ux_model_inode(model)
+    if key is None:
+        key = ("inode:%s:%s" % (dev, inode) if inode is not None
+               else "rel:" + str(model.get("rel", "")))
+        entry = {}
+        data["models"][key] = entry
+    aliases = list(entry.get("aliases") or [])
+    for alias in _ux_model_aliases(model) + ([entry["rel"]]
+                                              if entry.get("rel") else []):
+        if isinstance(alias, str) and alias and alias not in aliases:
+            aliases.append(alias)
+    entry.update({"rel": model.get("rel"), "name": model.get("name"),
+                  "size_bytes": model.get("size_bytes"),
+                  "aliases": aliases})
+    if inode is not None:
+        entry["inode"], entry["dev"] = inode, dev
+    entry.update(clean)
+    return _ux_copy(entry) if atomic_json(MODEL_MEMORY_FILE, data) else None
+
+def note_model_event(model, event):
+    field = {"picked": "last_picked", "pick": "last_picked",
+             "loaded": "last_loaded", "load": "last_loaded"}.get(
+                 str(event).lower())
+    if not field:
+        raise ValueError("model event must be picked or loaded")
+    return update_model_memory(model, **{field: _now()})
+
+def model_memory_flags(model, memory=None):
+    """Short ASCII flags for picker rows, e.g. 'fav 4/5 weird note'."""
+    entry = _ux_memory_entry(load_model_memory() if memory is None
+                             else memory, model)
+    bits = []
+    if entry.get("favorite"):
+        bits.append("fav")
+    rating = entry.get("rating")
+    if isinstance(rating, int) and not isinstance(rating, bool) \
+            and 1 <= rating <= 5:
+        bits.append("%d/5" % rating)
+    if entry.get("weird"):
+        bits.append("weird")
+    if entry.get("note"):
+        bits.append("note")
+    return " ".join(bits)
+
+def _ux_benchmarks(model, limit=5):
+    log = os.environ.get("AI_BENCH_LOG",
+                         os.path.expanduser("~/.config/ai-model/benchmarks.log"))
+    names = set()
+    for x in _ux_model_aliases(model) + [str(model.get("name", ""))]:
+        names.update((x, stem(x), os.path.basename(x),
+                      stem(os.path.basename(x))))
+    rows = []
+    try:
+        with open(log) as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return []
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except Exception:
+            continue
+        if isinstance(row, dict) and str(row.get("model")) in names:
+            rows.append(row)
+    return rows[-limit:]
+
+def _ux_model_trap(model):
+    name = str(model.get("name") or os.path.basename(
+        str(model.get("rel", "")))).lower()
+    if name.startswith("kokoro"):
+        return "Kokoro is the TTS container, never a chat model to import."
+    if name == "ggml-base.en.bin" or name.startswith("ggml-base.en"):
+        return "Whisper ggml-base.en.bin - never convert it, not a chat model."
+    return ""
+
+def _ux_write_picked(rel):
+    parent = os.path.dirname(STATE)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp = STATE + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(rel + "\n")
+    os.replace(tmp, STATE)
+
+def _ux_edit_model_memory(model):
+    while True:
+        entry = model_memory_entry(model)
+        print()
+        print(ST.section("Model memory") + "  " + trunc(str(model["rel"]), 60))
+        print("  favorite %s   rating %s   weird %s" % (
+            "yes" if entry.get("favorite") else "no",
+            entry.get("rating") or "-", "yes" if entry.get("weird") else "no"))
+        print("  note: %s" % (entry.get("note") or "(none)"))
+        print(" %s favorite on/off  %s rating  %s weird on/off  %s note"
+              % (ST.num("1"), ST.num("2"), ST.num("3"), ST.num("4")))
+        print(ST.dim("  b back"))
+        c = ask("> ").lower()
+        if c in ("", "0", "b", "q"):
+            return
+        changes = None
+        if c == "1":
+            changes = {"favorite": not entry.get("favorite")}
+        elif c == "2":
+            text = ask("Rating 1-5 (0 clears, blank cancels): ")
+            if not text:
+                continue
+            if text not in ("0", "1", "2", "3", "4", "5"):
+                print("Rating must be 1-5; nothing changed."); continue
+            changes = {"rating": int(text) or None}
+        elif c == "3":
+            changes = {"weird": not entry.get("weird")}
+        elif c == "4":
+            text = ask("Note (blank cancels, - clears): ")
+            if not text:
+                continue
+            changes = {"note": "" if text == "-" else text}
+        else:
+            print("?"); continue
+        if update_model_memory(model, **changes) is None:
+            print(ST.fail("Model memory file is corrupt or unwritable - "
+                          "left exactly as it was."))
+
+def model_details(model):
+    """Details first, always.  Picking is one confirm, loading is a
+    second; there is no delete/import/convert row here at all."""
+    leave_alt()
+    while True:
+        entry, tags = model_memory_entry(model), load_tags()
+        tag = tag_entry(model, tags)
+        print()
+        print(ST.section("Model") + "  " + str(model.get("rel", "")))
+        print("  %d ctx (nominal)   %.2f GiB   tags: %s" % (
+            int(model.get("ctx") or 0), (model.get("size_bytes") or 0) / 1024**3,
+            ", ".join(str(t) for t in tag.get("tags", []) or []) or "-"))
+        if model.get("copies"):
+            print(ST.dim("  also at: " + ", ".join(
+                str(c) for c in model["copies"])))
+        if tag.get("note"):
+            print(ST.dim("  guide: " + _ux_text(tag["note"], 200)))
+        print("  memory: %s" % (model_memory_flags(model) or "(nothing yet)"))
+        if entry.get("note"):
+            print("  note: %s" % entry["note"])
+        for field, label in (("last_picked", "last picked"),
+                             ("last_loaded", "last loaded")):
+            if entry.get(field):
+                print("  %s: %s" % (label, entry[field]))
+        bench = _ux_benchmarks(model)
+        if bench:
+            print("  benchmarks:")
+            for row in bench:
+                print("    %s  %s tok/s  VRAM %s MiB" % (
+                    _ux_text(row.get("when"), 30), row.get("tok_s", "?"),
+                    row.get("vram_used", "n/a")))
+        trap = _ux_model_trap(model)
+        if trap:
+            print(ST.warn("  " + trap))
+        print(" %s pick it  %s edit memory  %s plan (VRAM math, loads nothing)"
+              % (ST.num("1"), ST.num("2"), ST.num("3")))
+        print(ST.dim("  b back.  Prune stays parked - nothing here deletes."))
+        c = ask("> ").lower()
+        if c in ("", "0", "b", "q"):
+            return None
+        if c == "1":
+            if trap:
+                print("Not picking that one. " + trap); continue
+            if not confirm("Pick %s?" % model["rel"]):
+                print("Left as-is."); continue
+            _ux_write_picked(str(model["rel"]))
+            note_model_event(model, "picked")
+            print("Active model: %s" % model["rel"])
+            if confirm("Load it now?"):
+                if load_picked() == 0:
+                    note_model_event(model, "loaded")
+            return model
+        if c == "2":
+            _ux_edit_model_memory(model)
+        elif c == "3":
+            run([ai_load_bin(), "--plan", str(model["rel"])])
+            pause()
+        else:
+            print("?")
+
+def _ux_remembered(favorites_only=False):
+    memory, rows = load_model_memory(), []
+    for m in _ux_models():
+        entry = _ux_memory_entry(memory, m)
+        remembered = bool(entry.get("favorite") or entry.get("note")
+                          or entry.get("rating") or entry.get("weird")
+                          or entry.get("last_picked")
+                          or entry.get("last_loaded"))
+        if remembered and (entry.get("favorite") or not favorites_only):
+            rows.append((m, entry))
+    rows.sort(key=lambda r: (not r[1].get("favorite"),
+                             -(r[1].get("rating") or 0),
+                             str(r[0].get("rel", "")).lower()))
+    return rows
+
+def _ux_memory_list(favorites_only=False):
+    leave_alt()
+    while True:
+        rows = _ux_remembered(favorites_only)
+        print()
+        print(ST.section("Favorite models" if favorites_only
+                         else "Remembered models"))
+        if not rows:
+            print("  Nothing here yet - pick a model and rate it, "
+                  "or *n it in the palette.")
+            pause(); return
+        for i, (m, _entry) in enumerate(rows):
+            print(clip_visible("%s %s %s" % (
+                ST.num("%3d" % (i + 1)), ST.row(i, trunc(str(m["rel"]), 58)),
+                ST.dim(model_memory_flags(m))), min(width(), 96)))
+        print(ST.dim("  b back"))
+        c = ask("> ").lower()
+        if c in ("", "0", "b", "q"):
+            return
+        if c.isdigit() and 1 <= int(c) <= len(rows):
+            model_details(rows[int(c) - 1][0])
+        else:
+            print("?")
+
+def _ux_memory_choose():
+    model = picker_select("pick")     # navigation only; writes nothing
+    if model:
+        model_details(model)
+
+def model_memory_menu():
+    submenu("Model memory", [
+        ("Remembered models", "favorites notes ratings",
+         lambda: _ux_memory_list(False), "nav"),
+        ("Favorite models", "", lambda: _ux_memory_list(True), "nav"),
+        ("Choose a model", "picker, then details", _ux_memory_choose, "nav"),
+    ])
+
+# ---- continue ----
+def _ux_state_ref(value, prefix=""):
+    """(id, label) from a deck-state ref that may be a string or dict."""
+    if isinstance(value, dict):
+        ident = value.get("id") or value.get("rel") or value.get("name") or ""
+        label = value.get("label") or value.get("title") or ident
+    elif isinstance(value, str):
+        ident = label = value
+    else:
+        return "", ""
+    ident = _ux_text(ident, 200)
+    if prefix and ident.startswith(prefix + ":"):
+        ident = ident[len(prefix) + 1:]
+    return ident, _ux_text(label, 80)
+
+def _ux_latest_bedtime():
+    """Whitelisted metadata only: title/style/date/shelf.  story.txt is
+    never opened and no other state.json field ever leaves this fn."""
+    base = os.environ.get("AI_BEDTIME_DIR", os.path.join(HOME, "ai", "bedtime"))
+    try:
+        names = os.listdir(base)
+    except OSError:
+        return None
+    candidates = []
+    for name in names:
+        if name.startswith(".") or name in ("exports", ".trash"):
+            continue
+        path = os.path.join(base, name, "state.json")
+        if os.path.isfile(path):
+            try:
+                candidates.append((os.path.getmtime(path), name, path))
+            except OSError:
+                pass
+    if not candidates:
+        return None
+    for _mtime, name, path in sorted(candidates, reverse=True):
+        try:
+            with open(path) as f:
+                state = json.load(f)
+        except Exception:
+            continue
+        if not isinstance(state, dict):
+            continue
+        created = str(state.get("created") or "")
+        date = created[:10] if re.fullmatch(r"\d{4}-\d{2}-\d{2}",
+                                            created[:10]) else _ux_date(path)
+        return {"title": _ux_text(state.get("title"), 70) or _ux_text(name, 70),
+                "style": _ux_text(state.get("style"), 40),
+                "date": date,
+                "shelf": "library" if state.get("shelf") == "library"
+                         else "draft"}
+    return {"unreadable": True}
+
+def _ux_latest_card():
+    base = os.environ.get("AI_MAKECARD_CARDS",
+                          os.path.join(HOME, "ai", "makecard", "out", "cards"))
+    try:
+        names = os.listdir(base)
+    except OSError:
+        return None
+    candidates = []
+    for name in names:
+        path = os.path.join(base, name)
+        if name.lower().endswith((".json", ".png")) and os.path.isfile(path):
+            try:
+                candidates.append((os.path.getmtime(path), name, path))
+            except OSError:
+                pass
+    if not candidates:
+        return None
+    _mtime, name, path = max(candidates)
+    label = ""
+    if name.lower().endswith(".json"):
+        data = load_json(path, {})
+        if isinstance(data, dict):
+            inner = data.get("data") if isinstance(data.get("data"), dict) else {}
+            label = _ux_text(data.get("name") or data.get("char_name")
+                             or inner.get("name"), 60)
+    return {"file": _ux_text(name, 80), "name": label, "date": _ux_date(path)}
+
+def continue_items():
+    """Where you left off, as plain dicts: id, kind, label, hint,
+    available, reason.  Stale things are shown stale, not hidden and
+    not run.  Bedtime/card rows carry whitelisted metadata only."""
+    state, memory = load_deck_state(), load_model_memory()
+    registry, models = action_registry(), _ux_models()
+    items = []
+    last = state.get("last_action")
+    if isinstance(last, dict) and last.get("id"):
+        entry = _ux_resolve(str(last["id"]), registry, models, memory)
+        items.append({"id": "last-action", "kind": "action",
+                      "label": "Last: " + _ux_text(
+                          (entry or {}).get("label") or last.get("label")
+                          or last["id"], 70),
+                      "hint": _ux_text(last.get("when"), 30),
+                      "available": bool(entry), "entry": entry,
+                      "reason": "" if entry else "that action/model is gone"})
+    rel, _label = _ux_state_ref(state.get("last_model"), "model")
+    rel = rel or picked_rel()
+    if rel:
+        model = next((m for m in models if rel == m.get("rel")
+                      or rel in (m.get("copies") or [])), None)
+        items.append({"id": "last-model", "kind": "model",
+                      "label": "Model: " + trunc(rel, 62),
+                      "hint": model_memory_flags(model, memory) if model else "",
+                      "available": bool(model), "model": model,
+                      "reason": "" if model else
+                      "stale - not in the model list"})
+    mode_id, mode_label = _ux_state_ref(state.get("last_mode"), "mode")
+    if mode_id:
+        known = _ux_modes()
+        match = next((m for m in known if m[0] == mode_id), None)
+        available = bool(_ux_other("run_mode")) and (bool(match) or not known)
+        items.append({"id": "last-mode", "kind": "mode", "mode": mode_id,
+                      "label": "Mode: " + (match[1] if match
+                                           else mode_label or mode_id),
+                      "hint": "", "available": available,
+                      "reason": "" if available else
+                      "mode is gone or modes are not in this build"})
+    profile_id, profile_label = _ux_state_ref(state.get("last_profile"),
+                                              "profile")
+    if profile_id:
+        known = _ux_profiles()
+        match = next((p for p in known if p[0] == profile_id), None)
+        available = bool(_ux_other("profiles_menu")) \
+            and (bool(match) or not known)
+        items.append({"id": "last-profile", "kind": "profile",
+                      "profile": profile_id,
+                      "label": "Profile: " + (match[1] if match
+                                              else profile_label or profile_id),
+                      "hint": "opens profiles", "available": available,
+                      "reason": "" if available else
+                      "profile is gone or profiles are not in this build"})
+    bedtime = _ux_latest_bedtime()
+    if bedtime:
+        if bedtime.get("unreadable"):
+            items.append({"id": "bedtime", "kind": "bedtime",
+                          "label": "Bedtime: latest story unreadable",
+                          "hint": "", "available": False,
+                          "reason": "state.json is corrupt - left alone"})
+        else:
+            items.append({"id": "bedtime", "kind": "bedtime",
+                          "label": "Bedtime: " + bedtime["title"],
+                          "hint": "  ".join(x for x in (
+                              bedtime["date"], bedtime["style"],
+                              bedtime["shelf"]) if x),
+                          "available": True, "reason": "",
+                          "bedtime": bedtime})
+    card = _ux_latest_card()
+    if card:
+        items.append({"id": "card", "kind": "card",
+                      "label": "Card: " + (card["name"] or card["file"]),
+                      "hint": "  ".join(x for x in (card["date"],
+                                                    card["file"]) if x),
+                      "available": True, "reason": "", "card": card})
+    return items
+
+def _ux_continue_run(item):
+    if not item.get("available"):
+        leave_alt()
+        print("%s - %s. Nothing run." % (item["label"],
+                                         item.get("reason") or "unavailable"))
+        pause()
+        return False
+    kind = item["kind"]
+    if kind == "action":
+        return _ux_invoke(item["entry"])
+    if kind == "model":
+        model_details(item["model"])   # pick/load still confirmed there
+        return True
+    if kind == "mode":
+        return _ux_invoke({"id": "mode:" + item["mode"],
+                           "label": item["label"], "kind": "mode",
+                           "mode": item["mode"]})
+    if kind == "profile":
+        fn = _ux_other("profiles_menu")
+        if fn:
+            fn(); return True
+        return _ux_missing("Profiles")
+    leave_alt()
+    if kind == "bedtime":
+        run(["ai-bedtime"])            # its own menu; resume lives there
+        pause()
+        return True
+    if kind == "card":
+        print(" %s deep card (ai-makecard)   %s card manager (innkeeper)"
+              "   b back" % (ST.num("1"), ST.num("2")))
+        c = ask("> ").lower()
+        if c == "1":
+            run(["ai-makecard"]); pause(); return True
+        if c == "2":
+            innkeeper(); pause(); return True
+        return False
+    return False
+
+def continue_menu():
+    items = continue_items()
+    if not items:
+        leave_alt()
+        print("Nothing to continue yet - no last action, model, mode, "
+              "story or card on record.")
+        pause()
+        return
+    submenu("Continue", [
+        (trunc(item["label"], 44),
+         item["hint"] if item["available"] else "stale: " + item["reason"],
+         (lambda item=item: _ux_continue_run(item)), "nav")
+        for item in items])
+
+# ---- attract ----
+def attract_idle_seconds():
+    """0 = off (the default).  Deck state: attract_idle_minutes."""
+    minutes = load_deck_state().get("attract_idle_minutes", 0)
+    if isinstance(minutes, bool) or not isinstance(minutes, (int, float)):
+        return 0
+    minutes = int(minutes)
+    return min(minutes, 180) * 60 if minutes > 0 else 0
+
+def _ux_center(text, w):
+    text = clip_visible(text, w)
+    return " " * max(0, (w - visible_width(text)) // 2) + text
+
+def _ux_axolotl(tick):
+    eyes = "-    -" if tick % 7 == 6 else "o    o"
+    gills = "\\||/          \\||/" if tick % 2 else "/||\\          /||\\"
+    return [gills,
+            "  (   %s   )" % eyes,
+            "   \\    __    /",
+            "    '--------'",
+            "     /|    |\\"]
+
+def attract_screen(cols, rows, stats=None, tick=0):
+    """Exactly `rows` fitted lines, nothing wider than cols-1, pure:
+    stats come in, no probing here.  Plain style stays pure ASCII."""
+    cols, rows = max(10, int(cols)), max(2, int(rows))
+    if rows < 5 or cols < 24:
+        return fitted_frame([_ux_center("MiTSUMi", cols - 1)], "", "",
+                            cols, rows)
+    stats = stats if isinstance(stats, dict) else {}
+    w = min(cols - 1, 78)
+    top = banner_lines(cols >= 80 and rows >= 26, w)
+    when = _ux_text(stats.get("time"), 40) or datetime.datetime.now().strftime(
+        "%a %Y-%m-%d  %H:%M")
+    body = ["", _ux_center(ST.white(when), w), ""]
+    body += [_ux_center(ST.cyan(l.ljust(22)), w)
+             for l in _ux_axolotl(int(tick))]
+    body.append("")
+    shade = "░▒▓" if ST.on else ".:"
+    body.append(_ux_center(ST.dim("%s selekta // local ai deck %s"
+                                  % (shade, shade[::-1])), w))
+    for key, label in (("running", "running"), ("picked", "picked"),
+                       ("vram", "vram"), ("services", "services"),
+                       ("models", "models")):
+        if stats.get(key) not in (None, ""):
+            body.append(_ux_center("%s  %s" % (
+                ST.dim("%-8s" % label),
+                ST.row(0, trunc(_ux_text(stats[key], 90), max(8, w - 12)))), w))
+    capacity = max(1, rows - 2 - len(top))
+    lines, _meta = assemble_screen(
+        top, body[:capacity], ST.dim(_ux_center("any key wakes", w)),
+        cols, rows, 0, content_w=w)
+    return fitted_frame(lines, "", "", cols, rows)
+
+def _ux_attract_stats():
+    try:
+        st, models = probe_all(), _ux_models()
+        up, running = st.get("kobold", (False, None))
+        vram = st.get("vram")
+        return {"running": running or ("Kobold up" if up else "Kobold down"),
+                "picked": picked_rel() or "(none)",
+                "vram": ("{:,} / {:,} MiB used".format(vram[0], vram[1])
+                         if vram else "n/a"),
+                "services": "  ".join(
+                    "%s %s" % (k, "up" if st.get(k) else "down")
+                    for k in ("tavern", "kokoro", "innkeeper", "ollama")),
+                "models": "%d in the list" % len(models)}
+    except Exception:
+        return {}
+
+def attract_mode():
+    """Manual BBS screensaver: one frame a second, any key wakes,
+    resize picked up on the next tick, stats re-probed once a minute.
+    Plain / non-tty / classic: plainly off, nothing drawn."""
+    if not fitted_enabled():
+        leave_alt()
+        print("Attract needs a color terminal in Auto/Full display - "
+              "plain, classic and pipes stay plain.")
+        pause()
+        return False
+    import termios, tty
+    fd = sys.stdin.fileno()
+    try:
+        old_attrs = termios.tcgetattr(fd)
+    except Exception:
+        print("Attract could not take the terminal - nothing drawn.")
+        pause()
+        return False
+    stats, tick, size = _ux_attract_stats(), 0, None
+    try:
+        tty.setcbreak(fd, termios.TCSANOW)
+        attrs = termios.tcgetattr(fd)
+        attrs[3] &= ~termios.ISIG      # Ctrl-C is just another key: wake
+        termios.tcsetattr(fd, termios.TCSANOW, attrs)
+        _enter_alt()
+        while True:
+            cols, rows = term_size()
+            if (cols, rows) != size:
+                size = (cols, rows)
+                sys.stdout.write("\033[2J")
+            frame = attract_screen(cols, rows, stats, tick)
+            sys.stdout.write("\033[H"
+                             + "\r\n".join(l + "\033[K" for l in frame))
+            sys.stdout.flush()
+            if select.select([fd], [], [], 1.0)[0]:
+                os.read(fd, 32)        # any key (or sequence) wakes
+                return True
+            tick += 1
+            if tick % 60 == 0:
+                stats = _ux_attract_stats()
+    except (OSError, ValueError):
+        return False
+    finally:
+        leave_alt()
+        try:
+            termios.tcsetattr(fd, termios.TCSANOW, old_attrs)
+        except Exception:
+            pass
+
+def _ux_attract_settings():
+    leave_alt()
+    seconds = attract_idle_seconds()
+    print("Attract on idle: %s" % ("%d minutes" % (seconds // 60)
+                                   if seconds else "off (default)"))
+    text = ask("Minutes before attract (0 off, blank cancels): ")
+    if not text:
+        return
+    if not text.isdigit() or int(text) > 180:
+        print("Whole minutes, 0-180; nothing changed."); pause(); return
+    update_deck_state(attract_idle_minutes=int(text))
+    print("Attract on idle: %s." % ("%s minutes" % text
+                                    if int(text) else "off"))
+    pause()
+
+# ---- help / extras ----
+def _ux_help_body():
+    rows = [
+        ("1-20", "the main menu, exactly where they always were"),
+        ("0 / q", "quit        Enter  redraw with fresh probes"),
+        ("m", "modes - one-tap setups, plan shown, confirmed"),
+        ("/", "palette - /sound, /doctor, a model name; *n favorites"),
+        ("c", "continue - last action/model/mode, story, card"),
+        ("e", "extras - every new screen in one list"),
+        ("f", "fix - Doctor's guided, confirmed fixes"),
+        ("h", "this help"),
+        ("d", "display / output - auto, full, classic, pop-out"),
+        ("a", "attract - BBS screensaver, any key wakes"),
+        ("n / p", "next / previous page on a fitted screen"),
+        ("b", "back"),
+        ("", ""),
+        ("Enter", "is always the safe answer: no, back, or redraw"),
+        ("", "nothing switches, loads, stops or deletes silently;"),
+        ("", "model prune stays parked, Kokoro is never toggled or"),
+        ("", "imported, Whisper ggml-base.en.bin is never converted"),
+    ]
+    return [clip_visible(" %s  %s" % (ST.num("%-6s" % k), v), 78)
+            if k or v else "" for k, v in rows]
+
+def help_screen():
+    page = 0
+    while True:
+        if fitted_enabled():
+            def build(c, r, page=page):
+                w = min(c - 1, 78)
+                return assemble_screen(
+                    banner_lines(False, w)
+                    + [section_bar("MiTSUMi KEYS", w)],
+                    [clip_visible(l, w) for l in _ux_help_body()],
+                    ST.dim("  b back"), c, r, page, content_w=w)
+            c, meta = fitted_ask(build)
+            if c.lower() in ("n", "p") and meta.get("pages", 1) > 1:
+                page = min(meta["pages"] - 1, meta["page"] + 1) \
+                    if c.lower() == "n" else max(0, meta["page"] - 1)
+                continue
+            return
+        print()
+        print(section_bar("MiTSUMi KEYS"))
+        print("\n".join(_ux_help_body()))
+        ask(ST.dim("[Enter] back "))
+        return
+
+def _ux_screen_fn(name, label):
+    def go():
+        fn = _ux_other(name)
+        return fn() if fn else _ux_missing(label)
+    return go
+
+def extras_menu():
+    seconds = attract_idle_seconds()
+    def hint(name, text):
+        return text if _ux_other(name) else "not in this build"
+    submenu("Extras", [
+        ("Command palette", "/ sound doctor models",
+         lambda: palette(""), "nav"),
+        ("Continue", "where you left off", continue_menu, "nav"),
+        ("Modes", hint("modes_menu", "one-tap setups"),
+         _ux_screen_fn("modes_menu", "Modes"), "nav"),
+        ("Doctor fix", hint("doctor_fix", "guided, confirmed"),
+         _ux_screen_fn("doctor_fix", "Doctor fix"), "nav"),
+        ("Profiles", hint("profiles_menu", "saved setups"),
+         _ux_screen_fn("profiles_menu", "Profiles"), "nav"),
+        ("Downloads", hint("downloads_menu", "model downloads"),
+         _ux_screen_fn("downloads_menu", "Downloads"), "nav"),
+        ("Phone remote", hint("phone_remote_menu", "control from the phone"),
+         _ux_screen_fn("phone_remote_menu", "Phone remote"), "nav"),
+        ("Black box", hint("black_box_menu", "what the deck did / undo"),
+         _ux_screen_fn("black_box_menu", "Black box"), "nav"),
+        ("Restore points", hint("restore_points_menu", "config snapshots"),
+         _ux_screen_fn("restore_points_menu", "Restore points"), "nav"),
+        ("Model memory", "favorites notes ratings", model_memory_menu, "nav"),
+        ("Attract", "BBS screensaver", attract_mode, "nav"),
+        ("Attract on idle", "%d min" % (seconds // 60) if seconds else "off",
+         _ux_attract_settings, "nav"),
+        ("Display / output", "auto full classic pop-out", display_menu, "nav"),
+        ("Help", "keys", help_screen, "nav"),
+    ])

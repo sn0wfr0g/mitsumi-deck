@@ -1,0 +1,1001 @@
+# ---------- one-tap modes / Doctor fix / profiles ----------
+# Plan first, from actual probes; Enter is always no.  A mode gets one
+# clear overall confirm plus the confirms that must stay separate (sudo
+# GPU cap, per-PID free-the-card, stopping Kobold before Forge).  Config
+# can only tune whitelisted values below -- it can never name a command.
+# Nothing here deletes models, imports Kokoro, converts Whisper .bin
+# files, touches the California VPN egress, or invents a launcher.
+_MODE_ORDER = ("play", "bedtime", "forge", "game", "work", "blackout")
+_MODE_TITLES = {"play": "Play", "bedtime": "Bedtime", "forge": "Forge",
+                "game": "Game", "work": "Work", "blackout": "Blackout"}
+_MODE_SVC = {"kobold": "KoboldCpp", "tavern": "SillyTavern",
+             "kokoro": "Kokoro", "innkeeper": "Innkeeper", "ollama": "Ollama"}
+_MODE_STARTABLE = ("kobold", "tavern", "kokoro", "innkeeper")
+_MODE_DEFAULTS = {"version": 1, "modes": {
+    "play": {},
+    # False means "leave keep-awake alone", never "turn it off".
+    "bedtime": {"keep_awake": True},
+    "forge": {},
+    "game": {"launch_steam": True, "free_card": True, "gpu_cap_watts": None},
+    # Conservative by default: status only.  keep_awake null = leave alone.
+    "work": {"services": [], "keep_awake": None},
+    "blackout": {"brightness": 0},
+}}
+_MODE_JSON_BAD = object()
+
+def _mode_json_status(path):
+    """(dict-or-None, 'missing'|'ok'|'corrupt') -- corrupt is never
+    silently treated as missing, so callers can refuse to overwrite it."""
+    if not os.path.exists(path):
+        return None, "missing"
+    data = load_json(path, _MODE_JSON_BAD)
+    if data is _MODE_JSON_BAD or not isinstance(data, dict):
+        return None, "corrupt"
+    return data, "ok"
+
+def _mode_copy_json(data):
+    return json.loads(json.dumps(data))
+
+def _mode_clean_services(value, allowed=_MODE_STARTABLE):
+    if not isinstance(value, (list, tuple)):
+        return None
+    out = []
+    for key in value:
+        if key not in allowed:
+            return None
+        if key not in out:
+            out.append(key)
+    return out
+
+def _sanitize_modes_config(raw):
+    """Effective config + plain warnings.  Invalid values fall back to
+    the transparent default and say so; unknown fields are ignored
+    here and left untouched on disk."""
+    cfg = _mode_copy_json(_MODE_DEFAULTS)
+    warnings = []
+    if not isinstance(raw, dict):
+        return cfg, ["modes config is not an object; defaults used"]
+    modes = raw.get("modes", {})
+    if not isinstance(modes, dict):
+        return cfg, ["modes config 'modes' is not an object; defaults used"]
+    _sections = {}
+    def section(name):
+        if name not in _sections:
+            value = modes.get(name, {})
+            if not isinstance(value, dict):
+                warnings.append("%s config is not an object; defaults used" % name)
+                value = {}
+            _sections[name] = value
+        return _sections[name]
+    def boolean(name, key):
+        value = section(name).get(key, cfg["modes"][name][key])
+        if isinstance(value, bool):
+            cfg["modes"][name][key] = value
+        else:
+            warnings.append("%s.%s is not true/false; default used" % (name, key))
+    boolean("bedtime", "keep_awake")
+    boolean("game", "launch_steam")
+    boolean("game", "free_card")
+    watts = section("game").get("gpu_cap_watts")
+    if watts is None:
+        pass
+    elif isinstance(watts, int) and not isinstance(watts, bool) and 50 <= watts <= 250:
+        cfg["modes"]["game"]["gpu_cap_watts"] = watts
+    else:
+        warnings.append("game.gpu_cap_watts is not null or 50-250; cap left alone")
+    services = _mode_clean_services(section("work").get("services", []))
+    if services is None:
+        warnings.append("work.services has an unknown/unstartable service; "
+                        "default (none) used")
+    else:
+        cfg["modes"]["work"]["services"] = services
+    awake = section("work").get("keep_awake")
+    if awake is None or isinstance(awake, bool):
+        cfg["modes"]["work"]["keep_awake"] = awake
+    else:
+        warnings.append("work.keep_awake is not true/false/null; left alone")
+    bright = section("blackout").get("brightness", 0)
+    if isinstance(bright, int) and not isinstance(bright, bool) and 0 <= bright <= 100:
+        cfg["modes"]["blackout"]["brightness"] = bright
+    else:
+        warnings.append("blackout.brightness is not 0-100; default 0 used")
+    return cfg, warnings
+
+def _load_modes_config():
+    raw, status = _mode_json_status(MODES_FILE)
+    if status == "missing":
+        return _mode_copy_json(_MODE_DEFAULTS), [], status
+    if status == "corrupt":
+        return (_mode_copy_json(_MODE_DEFAULTS),
+                ["%s is corrupt; defaults used, file left untouched" % MODES_FILE],
+                status)
+    cfg, warnings = _sanitize_modes_config(raw)
+    return cfg, warnings, status
+
+def _mode_brightness_map(value):
+    if not isinstance(value, dict) or not value:
+        return None
+    out = {}
+    for name, level in value.items():
+        if not re.fullmatch(r"[A-Za-z0-9_.:-]+", str(name)):
+            return None
+        if (not isinstance(level, (int, float)) or isinstance(level, bool)
+                or not 0 <= level <= 100):
+            return None
+        out[str(name)] = int(level)
+    return out
+
+def _read_night_undo():
+    """(map-or-None, corrupt?) for the shared night/blackout undo."""
+    if not os.path.exists(NIGHT_STATE):
+        return None, False
+    got = _mode_brightness_map(load_json(NIGHT_STATE, _MODE_JSON_BAD))
+    return got, got is None
+
+def _mode_no_controls(value):
+    return isinstance(value, str) and bool(value) and not any(
+        ord(c) < 32 or ord(c) == 127 for c in value)
+
+def _stop_expected(deck):
+    got = deck.get("stop_expected") if isinstance(deck, dict) else None
+    return [k for k in got if k in _MODE_STARTABLE] if isinstance(got, list) else []
+
+def _mode_snapshot(name, state):
+    """Actual state, or a normalized injected state (tests).  Only the
+    probes this mode needs are run."""
+    if state is not None:
+        state = state if isinstance(state, dict) else {}
+        services = state.get("services") if isinstance(state.get("services"), dict) else {}
+        return {
+            "services": {k: bool(services.get(k)) for k in _MODE_SVC},
+            "running_model": state.get("running_model") or None,
+            "picked": str(state.get("picked") or ""),
+            "vram": (tuple(state["vram"]) if isinstance(state.get("vram"), (list, tuple))
+                     and len(state["vram"]) == 3 and all(
+                         isinstance(x, (int, float)) and not isinstance(x, bool)
+                         for x in state["vram"]) else None),
+            "hogs": [tuple(h) for h in (state.get("hogs") or [])
+                     if isinstance(h, (list, tuple)) and len(h) == 3],
+            "brightness": state.get("brightness"),
+            "keep_awake": bool(state.get("keep_awake")),
+            "steam": bool(state.get("steam")),
+            "night_undo": state.get("night_undo"),
+            "night_undo_corrupt": bool(state.get("night_undo_corrupt")),
+        }
+    st = probe_all()
+    undo, undo_bad = _read_night_undo() if name == "blackout" else (None, False)
+    return {
+        "services": {"kobold": bool(st["kobold"][0]),
+                     "tavern": bool(st["tavern"]), "kokoro": bool(st["kokoro"]),
+                     "innkeeper": bool(st["innkeeper"]),
+                     "ollama": bool(st["ollama"])},
+        "running_model": st["kobold"][1], "picked": picked_rel(),
+        "vram": st["vram"],
+        "hogs": _hogs() if name in ("game", "forge") else [],
+        "brightness": _brightness() if name == "blackout" else None,
+        "keep_awake": bool(_inhibit_pid()),
+        "steam": _tool_available(STEAM_BIN) if name == "game" else False,
+        "night_undo": undo, "night_undo_corrupt": undo_bad,
+    }
+
+def _mode_picked_mismatch(picked, running):
+    return bool(picked and running
+                and stem(os.path.basename(picked)) != running)
+
+def mode_plan(name, state=None):
+    """Exact, side-effect-free plan dict: steps, no-ops, warnings,
+    blocked, whitelisted actions, effective config, and the snapshot
+    it was read from.  state may inject that snapshot (and 'config')."""
+    name = str(name or "").strip().lower()
+    if name not in _MODE_TITLES:
+        return {"name": name, "title": name or "?", "steps": [], "noops": [],
+                "warnings": ["Unknown mode %r; known: %s"
+                             % (name, ", ".join(_MODE_ORDER))],
+                "blocked": True, "actions": [], "config": {}, "state": {}}
+    if isinstance(state, dict) and "config" in state:
+        cfg, warnings = _sanitize_modes_config(state["config"])
+    else:
+        cfg, warnings, _status = _load_modes_config()
+    snap = _mode_snapshot(name, state)
+    conf, svc = cfg["modes"][name], snap["services"]
+    steps, noops, actions, blocked = [], [], [], False
+    warnings = list(warnings)
+    def act(step, **action):
+        steps.append(step); actions.append(action)
+    if name == "play":
+        if not snap["picked"]:
+            warnings.append("No picked model in %s; ai-nike decides, "
+                            "nothing is picked for you" % STATE)
+        if _mode_picked_mismatch(snap["picked"], snap["running_model"]):
+            warnings.append("Picked %s is not the running %s; Play does not "
+                            "switch models behind your back"
+                            % (snap["picked"], snap["running_model"]))
+        for key in _MODE_STARTABLE:
+            if svc[key]:
+                noops.append("%s already up; no separate start" % _MODE_SVC[key])
+        act("Launch ai-nike (picked: %s); ai-nike owns its own startup"
+            % (snap["picked"] or "(none)"), kind="run", argv=["ai-nike"],
+            label="ai-nike")
+    elif name == "bedtime":
+        if conf["keep_awake"] and snap["keep_awake"]:
+            noops.append("Keep-awake already on")
+        elif conf["keep_awake"]:
+            act("Turn keep-awake ON first (bedtime.keep_awake=true; blocks "
+                "sleep only, screens can still go dark)",
+                kind="keep_awake", on=True, label="keep-awake")
+        else:
+            noops.append("Keep-awake left exactly as-is "
+                         "(bedtime.keep_awake=false in modes.json)")
+        act("Launch ai-bedtime and use its own menu; no story, style, or "
+            "timer is chosen here", kind="run", argv=["ai-bedtime"],
+            label="ai-bedtime")
+    elif name == "forge":
+        if svc["kobold"]:
+            warnings.append("KoboldCpp is up (%s) and holding VRAM; it is "
+                            "never stopped silently"
+                            % (snap["running_model"] or "model unreadable"))
+            step = ("Ask explicitly: stop Kobold first, launch ai-makecard "
+                    "anyway, or cancel")
+        else:
+            noops.append("KoboldCpp already down; no VRAM conflict from it")
+            step = "Launch ai-makecard"
+        if not svc["ollama"]:
+            warnings.append("Ollama probed down and the deck has no honest "
+                            "launcher for it; ai-makecard may say so itself")
+        if snap["vram"] and snap["vram"][2] < 2048:
+            warnings.append("Only {:,} MiB VRAM free{}".format(
+                snap["vram"][2],
+                "; biggest GPU process %s pid %d" % (snap["hogs"][0][1],
+                snap["hogs"][0][0]) if snap["hogs"] else ""))
+        act(step, kind="forge", label="ai-makecard")
+    elif name == "game":
+        for key in ("kobold", "tavern", "kokoro", "innkeeper", "ollama"):
+            if not svc[key]:
+                noops.append("%s already down" % _MODE_SVC[key])
+            elif key == "ollama":
+                act("Unload Ollama models (its port may honestly stay up)",
+                    kind="service", key=key, action="stop", label="Ollama unload")
+            else:
+                act("Stop %s" % _MODE_SVC[key], kind="service", key=key,
+                    action="stop", label="%s stop" % _MODE_SVC[key])
+        if conf["free_card"]:
+            act("Free the card: confirm per remaining GPU PID "
+                "(Enter keeps each process)", kind="free_card", label="free the card")
+        else:
+            noops.append("Free-the-card skipped (game.free_card=false)")
+        if conf["gpu_cap_watts"]:
+            act("Set GPU cap to %d W (separate sudo confirm; volatile)"
+                % conf["gpu_cap_watts"], kind="gpu_cap",
+                watts=conf["gpu_cap_watts"], label="GPU cap")
+        else:
+            noops.append("GPU power cap unchanged (game.gpu_cap_watts=null)")
+        if conf["launch_steam"] and snap["steam"]:
+            act("Launch Steam (%s), detached" % STEAM_BIN,
+                kind="steam", label="Steam")
+        elif conf["launch_steam"]:
+            warnings.append("Steam not found (%s); nothing launched instead"
+                            % STEAM_BIN)
+        else:
+            noops.append("Steam not launched (game.launch_steam=false)")
+        if svc["tavern"]:
+            warnings.append("SillyTavern stop uses ai-stop's broad pattern: "
+                            "any 'node server.js'")
+        if snap["keep_awake"]:
+            warnings.append("Keep-awake is ON and Game leaves it on")
+    elif name == "work":
+        act("Show actual service and VRAM status", kind="status", label="status")
+        if not conf["services"]:
+            noops.append("No service starts configured (work.services=[]); "
+                         "Work is status-only by default")
+        for key in conf["services"]:
+            if svc[key]:
+                noops.append("%s already up" % _MODE_SVC[key])
+            else:
+                act("Start %s (configured in work.services)" % _MODE_SVC[key],
+                    kind="service", key=key, action="start",
+                    label="%s start" % _MODE_SVC[key])
+        if "kobold" in conf["services"] and not svc["kobold"] and not snap["picked"]:
+            warnings.append("KoboldCpp start goes through ai-load, but no "
+                            "model is picked")
+        if conf["keep_awake"] is None:
+            noops.append("Keep-awake left alone (work.keep_awake=null)")
+        elif conf["keep_awake"] == snap["keep_awake"]:
+            noops.append("Keep-awake already %s"
+                         % ("on" if snap["keep_awake"] else "off"))
+        else:
+            act("Turn keep-awake %s (configured)"
+                % ("ON" if conf["keep_awake"] else "OFF"),
+                kind="keep_awake", on=conf["keep_awake"], label="keep-awake")
+    else:   # blackout: kscreen brightness only, never fake DND/DPMS
+        current = _mode_brightness_map(snap["brightness"])
+        noops.append("Do Not Disturb, DPMS, services, and keep-awake are "
+                     "not touched (no clean CLI switch is faked)")
+        if current is None:
+            blocked = True
+            warnings.append("kscreen-doctor does not report usable "
+                            "brightness here; Blackout changes nothing")
+        elif snap["night_undo_corrupt"]:
+            blocked = True
+            warnings.append("%s exists but is unreadable; refusing to "
+                            "overwrite the only undo" % NIGHT_STATE)
+        elif all(v == conf["brightness"] for v in current.values()) \
+                and not snap["night_undo"]:
+            noops.append("Every reported screen is already at %d; no undo "
+                         "is invented from a dark screen" % conf["brightness"])
+        else:
+            if snap["night_undo"]:
+                noops.append("Existing undo %s kept as the original"
+                             % (snap["night_undo"],))
+            else:
+                steps.append("Save brightness %s as undo in %s"
+                             % (current, NIGHT_STATE))
+            act("Set every reported screen %s to brightness %d via "
+                "kscreen-doctor%s" % (current, conf["brightness"],
+                " (screens may go fully dark; Undo is in this menu)"
+                if conf["brightness"] == 0 else ""),
+                kind="blackout", brightness=conf["brightness"], label="blackout")
+    return {"name": name, "title": _MODE_TITLES[name], "steps": steps,
+            "noops": noops, "warnings": warnings, "blocked": blocked,
+            "actions": actions, "config": conf, "state": snap}
+
+def _print_mode_plan(plan):
+    print(section_bar("%s MODE - PLAN FIRST" % plan["title"].upper()))
+    snap = plan["state"]
+    if snap:
+        print("Actual: " + ", ".join(
+            "%s %s" % (_MODE_SVC[k], "up" if v else "down")
+            for k, v in snap["services"].items()))
+        print("Picked: %s   Running: %s   Keep-awake: %s" % (
+            snap["picked"] or "(none)", snap["running_model"] or "(none)",
+            "ON" if snap["keep_awake"] else "off"))
+        if snap["vram"]:
+            print("VRAM: {:,} / {:,} MiB used, {:,} MiB free".format(*snap["vram"]))
+    for i, step in enumerate(plan["steps"], 1):
+        print(" %d. %s" % (i, step))
+    for line in plan["noops"]:
+        print(ST.dim("  no-op: " + line))
+    for line in plan["warnings"]:
+        print(ST.warn("  warning: " + line))
+    if plan["blocked"]:
+        print(ST.fail("Blocked; nothing will be changed."))
+
+def _mode_launch_steam():
+    if not _tool_available(STEAM_BIN):
+        return False, "Steam not found (%s)" % STEAM_BIN
+    try:
+        subprocess.Popen([STEAM_BIN], stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError as e:
+        return False, "Steam launch failed: %s" % e
+    return True, "Steam launch asked, detached (a window is not verified)"
+
+def _mode_probe_summary():
+    st = probe_all()
+    print("Probed now: KoboldCpp %s, SillyTavern %s, Kokoro %s, "
+          "Innkeeper %s, Ollama %s" % tuple(
+              "up" if x else "down" for x in
+              (st["kobold"][0], st["tavern"], st["kokoro"],
+               st["innkeeper"], st["ollama"])))
+    print("VRAM: " + ("{:,} / {:,} MiB used, {:,} MiB free".format(*st["vram"])
+                      if st["vram"] else "n/a"))
+    return st
+
+def _do_blackout(target):
+    current = _mode_brightness_map(_brightness())   # re-read, never stale
+    undo, undo_bad = _read_night_undo()
+    if current is None:
+        return False, "brightness no longer reported; nothing changed"
+    if undo_bad:
+        return False, "undo file unreadable; nothing changed"
+    if not undo and not atomic_json(NIGHT_STATE, current):
+        return False, "could not save undo; screens left as-is"
+    ok, detail = set_brightness_map({n: target for n in current})
+    readback = _mode_brightness_map(_brightness())
+    verified = bool(readback) and all(readback.get(n) == target for n in current)
+    return verified, "%s; undo %s" % (detail, undo or current)
+
+def _undo_blackout():
+    leave_alt()
+    undo, bad = _read_night_undo()
+    if bad:
+        print("%s is unreadable; left untouched for inspection." % NIGHT_STATE)
+        return False
+    if not undo:
+        print("No saved blackout/night brightness to restore.")
+        return False
+    print("Brightness now: %s" % (_brightness() or "n/a"))
+    if not confirm("Restore brightness %s?" % (undo,)):
+        print("Left as-is."); return False
+    _ok, detail = set_brightness_map(undo)
+    readback = _mode_brightness_map(_brightness())
+    verified = bool(readback) and all(readback.get(n) == v for n, v in undo.items())
+    print(detail)
+    if verified:
+        try: os.remove(NIGHT_STATE)
+        except OSError: pass
+        record_action("mode:blackout-undo", "Blackout undo", {"restored": undo})
+    else:
+        print("Not verified; undo file kept.")
+    return verified
+
+def _run_mode_action(action):
+    """(ok, detail, abort?) for one whitelisted plan action."""
+    kind = action["kind"]
+    if kind == "run":
+        rc = run(list(action["argv"]))
+        return rc == 0, "%s exit %d" % (action["argv"][0], rc), False
+    if kind == "keep_awake":
+        ok, detail = set_keep_awake(action["on"]); return ok, detail, False
+    if kind == "service":
+        ok, detail = service_change(action["key"], action["action"])
+        return ok, detail, False
+    if kind == "free_card":
+        free_the_card()
+        return True, "per-PID screen finished; kept PIDs stay kept", False
+    if kind == "gpu_cap":
+        ok, detail = set_gpu_cap_confirmed(action["watts"])
+        return ok, detail, False
+    if kind == "steam":
+        ok, detail = _mode_launch_steam(); return ok, detail, False
+    if kind == "status":
+        _mode_probe_summary(); return True, "actual status shown", False
+    if kind == "blackout":
+        ok, detail = _do_blackout(action["brightness"]); return ok, detail, False
+    if kind == "forge":
+        if _kobold()[0]:        # re-probe: the plan may be minutes old
+            print("KoboldCpp is still up and holding VRAM.")
+            print(" %s  Stop Kobold first   %s  Launch ai-makecard anyway"
+                  % (ST.num("1"), ST.num("2")))
+            choice = ask("Explicit choice (Enter cancels): ").lower()
+            if choice == "1":
+                if not confirm("Stop KoboldCpp now?"):
+                    return False, "Kobold kept; ai-makecard not launched", True
+                ok, detail = service_change("kobold", "stop")
+                if not ok:
+                    return False, detail + "; ai-makecard not launched", True
+                print(detail)
+            elif choice != "2":
+                return False, "cancelled; Kobold and ai-makecard untouched", True
+        rc = run(["ai-makecard"])
+        return rc == 0, "ai-makecard exit %d" % rc, False
+    return False, "unknown action refused", True
+
+def run_mode(name):
+    leave_alt()
+    plan = mode_plan(name)
+    _print_mode_plan(plan)
+    if plan["blocked"]:
+        log_event("mode-blocked", "%s blocked" % plan["title"],
+                  {"warnings": plan["warnings"]})
+        return False
+    if not plan["actions"]:
+        print("Nothing to do.")
+        record_action("mode:" + plan["name"], "%s mode (no-op)" % plan["title"])
+        return True
+    if not confirm("Run %s mode exactly as planned?" % plan["title"]):
+        print("Left as-is.")
+        log_event("mode-cancelled", "%s cancelled" % plan["title"])
+        return False
+    results = []
+    for action in plan["actions"]:
+        ok, detail, abort = _run_mode_action(action)
+        results.append((action["label"], bool(ok), detail))
+        print("  %s: %s - %s" % (action["label"], "ok" if ok else "FAILED", detail))
+        if abort:
+            break
+    if [a["kind"] for a in plan["actions"]] != ["status"]:
+        _mode_probe_summary()
+    if plan["name"] == "blackout":
+        print("Brightness read back: %s" % (_brightness() or "n/a"))
+    ok = all(x[1] for x in results) and len(results) == len(plan["actions"])
+    deck = load_deck_state()
+    expected = _stop_expected(deck)
+    if plan["name"] == "game":
+        expected = list(_MODE_STARTABLE)
+    elif plan["name"] in ("play", "bedtime", "forge"):
+        expected = []
+    elif plan["name"] == "work":
+        started = [a["key"] for a in plan["actions"] if a["kind"] == "service"]
+        expected = [k for k in expected if k not in started]
+    update_deck_state(last_mode=plan["name"], last_mode_ok=ok,
+                      stop_expected=expected)
+    record_action("mode:" + plan["name"],
+                  "%s mode%s" % (plan["title"], "" if ok else " (partial)"),
+                  {"results": [{"label": a, "ok": b, "detail": c}
+                               for a, b, c in results]})
+    if not ok:
+        print(ST.warn("Partial result, exactly as listed above; "
+                      "nothing is claimed fixed."))
+    return ok
+
+def _modes_config_screen():
+    cfg, warnings, status = _load_modes_config()
+    print("Mode config: %s (%s)" % (MODES_FILE, status))
+    print(json.dumps(cfg, indent=2, sort_keys=True))
+    for line in warnings:
+        print(ST.warn("warning: " + line))
+    print(ST.dim("Only these values are read. Commands are never taken "
+                 "from config. bedtime keep_awake=false and work "
+                 "keep_awake=null both mean leave it alone."))
+    if status == "missing" and confirm("Write these defaults so you can edit them?"):
+        print("Written." if atomic_json(MODES_FILE, cfg) else "Could not write.")
+    elif status == "corrupt" and confirm(
+            "Replace the corrupt modes.json with these defaults?"):
+        print("Replaced." if atomic_json(MODES_FILE, cfg) else "Could not write.")
+
+def modes_menu():
+    hints = {"play": "ai-nike, picked shown", "bedtime": "keep-awake + own menu",
+             "forge": "ai-makecard, VRAM choice", "game": "stop AI, free card",
+             "work": "status only by default", "blackout": "kscreen dim + undo"}
+    items = [(_MODE_TITLES[n], hints[n], (lambda n=n: run_mode(n)))
+             for n in _MODE_ORDER]
+    items += [("Undo blackout / night", "restore saved brightness", _undo_blackout),
+              ("Mode defaults", "show / write modes.json", _modes_config_screen)]
+    submenu("One-tap modes", items,
+            intro=[ST.dim("Every mode probes and shows its exact plan "
+                          "first. Enter = no.")])
+
+# ---- Doctor -> Fix it: structured findings, safe repairs only ----
+def _doctor_finding(severity, title, evidence, repair=None):
+    return {"severity": severity, "title": title,
+            "evidence": evidence, "repair": repair}
+
+def doctor_findings():
+    """[{severity, title, evidence, repair-id-or-None}] from actual
+    probes.  Down services Game deliberately stopped are not faults,
+    and a Kokoro 'survivor' needs recorded stop_expected evidence."""
+    st, findings = probe_all(), []
+    deck = load_deck_state()
+    expected = _stop_expected(deck)
+    sound = _sound()
+    if sound is None:
+        findings.append(_doctor_finding("warning", "Sound state unreadable",
+                                 "pactl and wpctl gave no default sink"))
+    elif sound["muted"]:
+        findings.append(_doctor_finding("warning", "Default sound sink is muted",
+                                 _sound_line(sound), "unmute"))
+    tz = _timezone()
+    if tz is None:
+        findings.append(_doctor_finding("warning", "Timezone unreadable",
+                                 "timedatectl and /etc/localtime gave nothing"))
+    elif tz != "America/Los_Angeles":
+        findings.append(_doctor_finding("warning", "Timezone is not Las Vegas",
+                                 "read %s" % tz, "timezone"))
+    ups = _ups()
+    if ups is None:
+        findings.append(_doctor_finding("warning", "UPS / NUT not answering",
+                                 "upsc cyberpower gave nothing", "nut-restart"))
+    elif set((ups.get("ups.status") or "").split()) & {"OB", "LB", "RB"}:
+        findings.append(_doctor_finding("warning", "UPS reports a power/battery state",
+                                 _ups_line(ups) + "; no battery 'repair' exists"))
+    if os.path.exists(INHIBIT_STATE) and not _inhibit_pid():
+        findings.append(_doctor_finding("info", "Stale keep-awake pid file",
+                                 "%s names no live inhibitor" % INHIBIT_STATE,
+                                 "stale-keep-awake"))
+    if st["kokoro"] and "kokoro" in expected:
+        findings.append(_doctor_finding(
+            "warning", "Kokoro is up after a recorded stop",
+            "deck stop_expected=%s (last mode %s), Kokoro probed up"
+            % (expected, deck.get("last_mode")), "stop-kokoro"))
+    picked, running = picked_rel(), st["kobold"][1]
+    if _mode_picked_mismatch(picked, running):
+        findings.append(_doctor_finding(
+            "warning", "Picked model is not running",
+            "picked %s, running %s; switching stays your explicit 4"
+            % (picked, running)))
+    if st["vram"] and st["vram"][2] < 2048 and not st["kobold"][0]:
+        hogs = _hogs()
+        if hogs:
+            findings.append(_doctor_finding(
+                "warning", "GPU mostly held while Kobold is down",
+                "{:,} MiB free; {} pid {} {:,} MiB (per-PID choice lives "
+                "in Free the card)".format(st["vram"][2], hogs[0][1],
+                                           hogs[0][0], hogs[0][2])))
+    up = {"kobold": st["kobold"][0], "tavern": st["tavern"],
+          "kokoro": st["kokoro"], "innkeeper": st["innkeeper"]}
+    for key in _MODE_STARTABLE:
+        if up[key] or key in expected:
+            continue
+        if key == "kobold" and not picked:
+            findings.append(_doctor_finding("info", "KoboldCpp is down",
+                                     "no picked model, so nothing to load"))
+        else:
+            findings.append(_doctor_finding(
+                "info", "%s is down" % _MODE_SVC[key],
+                "probed down" + ("; picked %s" % picked if key == "kobold" else ""),
+                "start-" + key))
+    if not st["ollama"] and deck.get("last_mode") != "game":
+        findings.append(_doctor_finding("info", "Ollama is down",
+                                 "no known launcher here; none is invented"))
+    return findings
+
+def _doctor_repair_prompt(repair):
+    return {"unmute": "Unmute the actual default sink?",
+            "timezone": "Set timezone to America/Los_Angeles with sudo?",
+            "nut-restart": "Restart NUT (nut-driver@cyberpower + nut-server) with sudo?",
+            "stale-keep-awake": "Remove only the stale keep-awake pid file?",
+            "stop-kokoro": "Stop Kokoro with podman?"}.get(
+                repair, "Start %s?" % _MODE_SVC.get(repair[6:], repair))
+
+def _doctor_do_repair(repair):
+    if repair == "unmute":
+        sound = _sound()        # actual sink again, right before acting
+        if not sound:
+            return False, "sound n/a now"
+        if not sound["muted"]:
+            return True, "already unmuted: " + _sound_line(sound)
+        argv = ([PACTL, "set-sink-mute", "@DEFAULT_SINK@", "0"]
+                if sound["tool"] == "pactl"
+                else [WPCTL, "set-mute", "@DEFAULT_AUDIO_SINK@", "0"])
+        r = capture(argv, 4)
+        return (r is not None and r.returncode == 0), "unmute argv ran"
+    if repair == "timezone":
+        rc = run([SUDO, TIMEDATECTL, "set-timezone", "America/Los_Angeles"])
+        return rc == 0, "timedatectl exit %d" % rc
+    if repair == "nut-restart":
+        rc = run([SUDO, SYSTEMCTL, "restart",
+                  "nut-driver@cyberpower.service", "nut-server.service"])
+        return rc == 0, "systemctl exit %d" % rc
+    if repair == "stale-keep-awake":
+        if _inhibit_pid():
+            return False, "a live inhibitor exists now; file kept"
+        try: os.remove(INHIBIT_STATE)
+        except OSError as e: return False, "could not remove: %s" % e
+        return True, "stale pid file removed"
+    if repair == "stop-kokoro":
+        return service_change("kokoro", "stop")
+    if repair.startswith("start-") and repair[6:] in _MODE_STARTABLE:
+        return service_change(repair[6:], "start")
+    return False, "unknown repair refused"
+
+def _doctor_verify(repair):
+    """Re-probe the real thing; a zero exit code alone proves nothing."""
+    if repair == "unmute":
+        s = _sound(); return bool(s and not s["muted"]), _sound_line(s)
+    if repair == "timezone":
+        tz = _timezone(); return tz == "America/Los_Angeles", "timezone %s" % (tz or "n/a")
+    if repair == "nut-restart":
+        d = _ups(); return d is not None, "UPS " + _ups_line(d)
+    if repair == "stale-keep-awake":
+        stale = os.path.exists(INHIBIT_STATE) and not _inhibit_pid()
+        return not stale, "keep-awake %s" % ("ON" if _inhibit_pid() else "off, no stale file")
+    if repair == "stop-kokoro":
+        up = service_is_up("kokoro")
+        return not up, "Kokoro probed %s" % ("up" if up else "down")
+    key = repair[6:]
+    if not repair.startswith("start-") or key not in _MODE_STARTABLE:
+        return False, "unknown repair refused"
+    up = service_is_up(key)
+    return up, "%s probed %s" % (_MODE_SVC[key], "up" if up else "down")
+
+def doctor_fix():
+    """Pasteable Doctor report first (saved), then findings.  One
+    confirmed safe repair at a time, each re-probed.  EasyEffects is
+    never killed and UPS batteries are never 'repaired'."""
+    leave_alt()
+    text = doctor_text()
+    saved = save_doctor(text)
+    print(text)
+    print("Saved: %s" % DOCTOR_FILE if saved else "Could not save %s" % DOCTOR_FILE)
+    all_ok = True
+    while True:
+        findings = doctor_findings()
+        if not findings:
+            print("No findings. Nothing to fix."); return all_ok
+        print(section_bar("DOCTOR - FIX IT"))
+        for i, f in enumerate(findings, 1):
+            print("%3d  [%s] %s - %s%s" % (i, f["severity"], f["title"],
+                  f["evidence"], "" if f["repair"] else "  (no safe repair here)"))
+        if not any(f["repair"] for f in findings):
+            print("No safe one-tap repair for these; nothing changed.")
+            return all_ok
+        choice = ask("Fix which number? (Enter = none) ").lower()
+        if choice in ("", "0", "b", "q"):
+            return all_ok
+        if not (choice.isdigit() and 1 <= int(choice) <= len(findings)) \
+                or not findings[int(choice) - 1]["repair"]:
+            print("? That line has no safe repair."); continue
+        finding = findings[int(choice) - 1]
+        repair = finding["repair"]
+        if not confirm(_doctor_repair_prompt(repair)):
+            print("Left as-is."); continue
+        _ran, detail = _doctor_do_repair(repair)
+        verified, evidence = _doctor_verify(repair)
+        print("%s: %s. Re-probed: %s" % (repair, detail, evidence))
+        if not verified:
+            all_ok = False
+            print(ST.warn("Not verified fixed; the finding may remain."))
+        else:
+            deck = load_deck_state()
+            expected = _stop_expected(deck)
+            if repair.startswith("start-") and repair[6:] in expected:
+                expected.remove(repair[6:])
+                update_deck_state(stop_expected=expected)
+        record_action("doctor-fix:" + repair, "Doctor fix %s" % repair,
+                      {"verified": verified, "evidence": evidence})
+
+# ---- character / session profiles ----
+# Only MiTSUMi's af_heart voice is known, so only that is seeded.
+# Voice is a label and context a stored preference: SillyTavern's
+# character/voice has no clean CLI selector, and ai-load alone decides
+# the context that actually loads.  Neither is faked.
+_PROFILE_SEEDS = {
+    "MiTSUMi": {"model": None, "voice": "af_heart", "context": None,
+                "launch": "ai-nike", "services": []},
+    "Wren": {"model": None, "voice": None, "context": None,
+             "launch": "none", "services": []},
+    "June": {"model": None, "voice": None, "context": None,
+             "launch": "none", "services": []},
+    "Stheno": {"model": None, "voice": None, "context": None,
+               "launch": "none", "services": []},
+}
+_PROFILE_LAUNCHES = ("ai-nike", "ai-bedtime", "none")
+
+def _profiles_data():
+    raw, status = _mode_json_status(PROFILES_FILE)
+    if status == "missing":
+        return {"version": 1, "profiles": {}}, status
+    if status == "corrupt" or not isinstance(raw.get("profiles", {}), dict) \
+            or any(not isinstance(v, dict)
+                   for v in raw.get("profiles", {}).values()):
+        return None, "corrupt"
+    raw.setdefault("profiles", {})
+    return raw, status
+
+def _profile_view(name, raw):
+    got = _mode_copy_json(_PROFILE_SEEDS.get(name, _PROFILE_SEEDS["Wren"]))
+    got.update(_mode_copy_json(raw or {}))       # unknown fields ride along
+    got["model"] = got["model"] if _mode_no_controls(got.get("model")) else None
+    got["voice"] = got["voice"] if _mode_no_controls(got.get("voice")) else None
+    ctx = got.get("context")
+    got["context"] = ctx if isinstance(ctx, int) and not isinstance(ctx, bool) \
+        and 128 <= ctx <= 1048576 else None
+    got["launch"] = got["launch"] if got.get("launch") in _PROFILE_LAUNCHES else "none"
+    got["services"] = _mode_clean_services(got.get("services", [])) or []
+    return got
+
+def load_profiles():
+    """{name: profile} with seeds; a corrupt file degrades to seeds
+    for reading and is refused by every save."""
+    data, _status = _profiles_data()
+    stored = data["profiles"] if data else {}
+    names = list(_PROFILE_SEEDS) + [n for n in stored
+                                     if n not in _PROFILE_SEEDS
+                                     and _valid_profile_name(n)]
+    return {n: _profile_view(n, stored.get(n, {})) for n in names}
+
+def _save_profiles(profiles):
+    data, status = _profiles_data()
+    if data is None:
+        print("%s is corrupt; left untouched, nothing saved." % PROFILES_FILE)
+        return False
+    data["profiles"] = profiles             # top-level unknowns preserved
+    data.setdefault("version", 1)
+    return atomic_json(PROFILES_FILE, data)
+
+def _profile_summary(name, p):
+    return ("%s: model %s | voice label %s | context preference %s | "
+            "launch %s | services %s" % (
+                name, p["model"] or "(unconfigured)", p["voice"] or "(none)",
+                p["context"] or "(none)", p["launch"],
+                ", ".join(p["services"]) or "(none)"))
+
+def _show_profiles():
+    _data, status = _profiles_data()
+    if status == "corrupt":
+        print(ST.warn("%s is corrupt; showing seeds, file untouched."
+                      % PROFILES_FILE))
+    for name, p in load_profiles().items():
+        print(_profile_summary(name, p))
+    print(ST.dim("SillyTavern character/voice cannot be cleanly selected "
+                 "from the CLI, so voice is a label only. Context is a "
+                 "stored preference; ai-load decides what loads."))
+
+def _valid_profile_name(name):
+    return bool(name and len(name) <= 40 and name == name.strip()
+                and not any(ord(c) < 32 or ord(c) == 127 for c in name))
+
+def _add_profile():
+    if _profiles_data()[0] is None:
+        print("%s is corrupt; left untouched." % PROFILES_FILE); return False
+    name = ask("Custom profile name (blank cancels): ").strip()
+    if not name:
+        return False
+    profiles = load_profiles()
+    if not _valid_profile_name(name):
+        print("Not a usable name (1-40 chars, no controls)."); return False
+    if name.lower() in [n.lower() for n in profiles]:
+        print("That profile already exists."); return False
+    profiles[name] = _profile_view(name, {})
+    ok = _save_profiles(profiles)
+    print("Added %s, unconfigured. Configure it next." % name if ok
+          else "Could not save.")
+    return ok
+
+def _configure_profile(name):
+    leave_alt()
+    if _profiles_data()[0] is None:
+        print("%s is corrupt; left untouched." % PROFILES_FILE); return False
+    while True:
+        profiles = load_profiles()
+        if name not in profiles:
+            print("No such profile."); return False
+        p = profiles[name]
+        print(_profile_summary(name, p))
+        print(ST.dim("Voice = label only (no clean SillyTavern CLI select). "
+                     "Context = preference only; ai-load decides."))
+        print(" 1 model from picked   2 model from loaded   3 pick model")
+        print(" 4 voice label   5 launch target   6 services")
+        print(" 7 context preference   8 clear model   b back")
+        choice = ask("> ").lower()
+        if choice in ("", "0", "b", "q"):
+            return True
+        changed = False
+        if choice == "1":
+            pick, cur = find_picked(get_models(refresh=True))
+            if pick:
+                p["model"], changed = pick["rel"], True
+            else:
+                print("Picked %s is missing/stale in ai-load's list; not saved."
+                      % (cur or "(none)"))
+        elif choice == "2":
+            running = _kobold()[1]
+            hits = [m for m in get_models(refresh=True)
+                    if running and stem(m["name"]) == running]
+            if len(hits) == 1:
+                p["model"], changed = hits[0]["rel"], True
+            else:
+                print("Loaded %s matches %d list rows; not guessed."
+                      % (running or "(none)", len(hits)))
+        elif choice == "3":
+            got = picker_select("pick"); leave_alt()
+            if got:
+                p["model"], changed = got["rel"], True
+        elif choice == "4":
+            value = ask("Voice label (blank keeps, - clears): ").strip()
+            if value == "-":
+                p["voice"], changed = None, True
+            elif value and len(value) <= 80 \
+                    and not any(ord(c) < 32 or ord(c) == 127 for c in value):
+                p["voice"], changed = value, True
+            elif value:
+                print("Not a usable label; kept.")
+        elif choice == "5":
+            value = ask("Launch: 1 ai-nike  2 ai-bedtime  3 none "
+                        "(blank keeps): ").lower()
+            if value in ("1", "2", "3"):
+                p["launch"] = _PROFILE_LAUNCHES[int(value) - 1]; changed = True
+            elif value:
+                print("? Kept.")
+        elif choice == "6":
+            value = ask("Services, comma list of %s (blank keeps, none "
+                        "clears): " % "/".join(_MODE_STARTABLE)).strip().lower()
+            if value == "none":
+                p["services"], changed = [], True
+            elif value:
+                got = _mode_clean_services([x.strip() for x in value.split(",") if x.strip()])
+                if got is None:
+                    print("Unknown/unstartable service in there; kept. "
+                          "Ollama has no launcher.")
+                else:
+                    p["services"], changed = got, True
+        elif choice == "7":
+            value = ask("Context preference (blank keeps, none clears): ").strip().lower()
+            if value == "none":
+                p["context"], changed = None, True
+            elif value.isdigit() and 128 <= int(value) <= 1048576:
+                p["context"], changed = int(value), True
+            elif value:
+                print("Not a sane context; kept.")
+        elif choice == "8":
+            p["model"], changed = None, True
+        else:
+            print("?")
+        if changed:
+            print("Saved." if _save_profiles(profiles) else "Could not save.")
+
+def _profile_write_picked(rel):
+    if not rel or any(ord(c) < 32 or ord(c) == 127 for c in rel):
+        return False
+    try:
+        parent = os.path.dirname(STATE)
+        os.makedirs(parent, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".picked-", dir=parent)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write(rel + "\n")
+            os.replace(tmp, STATE)
+        finally:
+            if os.path.exists(tmp): os.remove(tmp)
+        return picked_rel() == rel
+    except OSError:
+        return False
+
+def launch_profile(name):
+    leave_alt()
+    profiles = load_profiles()
+    if name not in profiles:
+        print("No profile %r." % (name,)); return False
+    p, picked = profiles[name], picked_rel()
+    print(section_bar("PROFILE %s - PLAN FIRST" % name.upper()))
+    print(_profile_summary(name, p))
+    print("Actual picked: %s   Running: %s" % (picked or "(none)",
+                                                _kobold()[1] or "(none)"))
+    print(ST.dim("Voice label is not sent anywhere (no clean SillyTavern "
+                 "CLI select). Context preference is not passed; "
+                 "ai-load decides."))
+    if not p["model"] and not p["services"] and p["launch"] == "none":
+        print("Unconfigured: nothing honest to launch. Configure it first.")
+        return False
+    differs = bool(p["model"] and p["model"] != picked)
+    if differs:
+        models = get_models(refresh=True)
+        known = [m["rel"] for m in models] + \
+                [c for m in models for c in m.get("copies", [])]
+        if p["model"] not in known:
+            print(ST.fail("Model %s is not in ai-load's current list; "
+                          "picked state left untouched." % p["model"]))
+            return False
+        print("Will set picked %s -> %s (separate confirm)."
+              % (picked or "(none)", p["model"]))
+        if _kobold()[0]:
+            print(ST.warn("KoboldCpp is already up: changing picked does "
+                          "not switch the running model (that stays your "
+                          "explicit load)."))
+    elif p["model"]:
+        print("No-op: that model is already picked.")
+    for key in p["services"]:
+        print("%s: %s" % (_MODE_SVC[key],
+              "already up, no-op" if service_is_up(key) else "will start"))
+    print("Launch target: %s" % p["launch"])
+    if not confirm("Launch profile %s as planned?" % name):
+        print("Left as-is.")
+        log_event("profile-cancelled", "%s cancelled" % name)
+        return False
+    results = []
+    if differs:
+        if not confirm("Set picked model state to %s?" % p["model"]):
+            print("Model switch declined; profile not launched.")
+            return False
+        if not _profile_write_picked(p["model"]):
+            print("Could not verify picked state; profile not launched.")
+            return False
+        results.append(("picked", True, picked_rel()))
+    for key in p["services"]:
+        ok, detail = service_change(key, "start")
+        results.append((_MODE_SVC[key], bool(ok), detail))
+        print("  %s: %s - %s" % (_MODE_SVC[key], "ok" if ok else "FAILED", detail))
+    if p["launch"] != "none":
+        rc = run([p["launch"]])
+        results.append((p["launch"], rc == 0, "exit %d" % rc))
+    _mode_probe_summary()
+    ok = all(x[1] for x in results)
+    deck = load_deck_state()
+    expected = [] if p["launch"] != "none" else [
+        k for k in _stop_expected(deck) if k not in p["services"]]
+    update_deck_state(last_profile=name, stop_expected=expected)
+    record_action("profile:" + name,
+                  "Profile %s%s" % (name, "" if ok else " (partial)"),
+                  {"model": p["model"], "launch": p["launch"],
+                   "results": [{"label": a, "ok": b, "detail": c}
+                               for a, b, c in results]})
+    if not ok:
+        print(ST.warn("Partial result, exactly as listed above."))
+    return ok
+
+def _profiles_pick_menu(title, fn):
+    profiles = load_profiles()
+    submenu(title, [(n, _profile_summary(n, p).split(": ", 1)[1],
+                     (lambda n=n: fn(n))) for n, p in profiles.items()])
+
+def profiles_menu():
+    submenu("Character / session profiles", [
+        ("Launch a profile", "plan + confirms first",
+         lambda: _profiles_pick_menu("Launch profile", launch_profile), "nav"),
+        ("Configure a profile", "picked/loaded/picker",
+         lambda: _profiles_pick_menu("Configure profile", _configure_profile), "nav"),
+        ("Add custom profile", "starts unconfigured", _add_profile),
+        ("Show profiles + limits", "labels, not fakes", _show_profiles),
+    ], intro=[ST.dim("Only MiTSUMi af_heart is seeded. Tavern character/"
+                     "voice has no clean CLI select.")])

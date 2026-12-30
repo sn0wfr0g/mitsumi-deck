@@ -1,0 +1,780 @@
+
+# ---------------- completion smoke / integration / regression ----------------
+# Inserted just before the final print/sys.exit.  This layer deliberately
+# does not re-count the base suite's unit-style checks as new coverage: the
+# main-number and submenu sweeps below are single-launch completion smokes
+# (state carries between screens), and the rest exercises seams between
+# layers -- palette/continue/modes/Doctor-fix/profiles/downloads/remote/
+# black-box/restore/attract, neighbouring ai-load and ai-bedtime contracts,
+# installer upgrades, corrupt/missing state, and fitted PTY behaviour.
+# Everything is fake commands, loopback, or a temp home; no live network,
+# services, sudo, downloads, or user config are touched.
+import http.client as _int_http
+import urllib.parse as _int_urlparse
+
+_INT_COUNTS = {"smoke": 0, "integration": 0, "PTY": 0, "regression": 0}
+def _int_check(category, name, ok, extra=""):
+    _INT_COUNTS[category] += 1
+    check("[%s] %s" % (category, name), bool(ok), str(extra))
+
+# The base suite may leave the imported module in classic/inline/pop-out
+# child state and pointing at the process's real home for paths it never
+# used.  Reset every path/tool this layer can reach before calling mod.
+os.environ.update({"FAKE_LOG": LOG, "FAKE_TLOG": TLOG,
+                   "FAKE_MODELS": MODELS_FILE,
+                   "AI_LOAD_BIN": os.path.join(BIN, "ai-load")})
+def _int_reset_mod():
+    mod.DISPLAY_MODE, mod.OUTPUT_MODE = "auto", "auto"
+    mod.NO_BANNER, mod.CHILD_MODE, mod._alt_active = False, False, False
+    mod.ST.on = True
+    mod._models = None
+    mod.STATE = STATE
+    mod.TAGS_FILE = os.path.join(HERE, "tags.json")
+    mod.GUIDE = os.path.join(HERE, "MODEL-GUIDE.md")
+    mod.SMI = os.path.join(BIN, "nvidia-smi")
+    for _attr, _name in (
+            ("PACTL", "pactl"), ("WPCTL", "wpctl"), ("UPSC", "upsc"),
+            ("KSCREEN", "kscreen-doctor"), ("SYSTEMCTL", "systemctl"),
+            ("SUDO", "sudo"), ("PODMAN", "podman"),
+            ("JOURNALCTL", "journalctl"), ("RPMOSTREE", "rpm-ostree"),
+            ("FLATPAK", "flatpak"), ("PKILL", "pkill"), ("OLLAMA", "ollama"),
+            ("TIMEDATECTL", "timedatectl"), ("SS", "ss"), ("CURL", "curl"),
+            ("BLUETOOTHCTL", "bluetoothctl"), ("PARECORD", "parecord"),
+            ("PAPLAY", "paplay"), ("SMARTCTL", "smartctl"),
+            ("SYSTEMD_INHIBIT", "systemd-inhibit")):
+        setattr(mod, _attr, os.path.join(BIN, _name))
+    mod.HF_BIN = "/nonexistent-hf-integration"
+    mod.QRENCODE = "/nonexistent-qrencode-integration"
+    mod.STEAM_BIN = "/nonexistent-steam-integration"
+    mod.URLS = {k: DOWN for k in mod.URLS}
+_int_reset_mod()
+
+def _int_home(name):
+    home = os.path.join(TMP, "integration", name, "home")
+    cfg = os.path.join(home, ".config", "ai-model")
+    os.makedirs(cfg, exist_ok=True)
+    extra = {
+        "AI_HOME": home,
+        "AI_INHIBIT_STATE": os.path.join(cfg, "inhibit.pid"),
+        "AI_NIGHT_STATE": os.path.join(cfg, "night.json"),
+        "AI_BENCH_LOG": os.path.join(cfg, "benchmarks.log"),
+        "AI_DISPLAY_FILE": os.path.join(cfg, "display.json"),
+        "AI_DOCTOR_FILE": os.path.join(cfg, "last-doctor.txt"),
+        "AI_HF_BIN": "/nonexistent-hf-integration",
+        "AI_QRENCODE": "/nonexistent-qrencode-integration",
+        "AI_STEAM_BIN": "/nonexistent-steam-integration",
+    }
+    return home, cfg, extra
+
+def _int_point_mod(home, cfg):
+    _int_reset_mod()
+    mod.HOME, mod.CONFIG_DIR = home, cfg
+    mod.DECK_STATE_FILE = os.path.join(cfg, "deck.json")
+    mod.BLACK_BOX_FILE = os.path.join(cfg, "black-box.jsonl")
+    mod.MODEL_MEMORY_FILE = os.path.join(cfg, "model-memory.json")
+    mod.PROFILES_FILE = os.path.join(cfg, "profiles.json")
+    mod.DOWNLOADS_FILE = os.path.join(cfg, "downloads.json")
+    mod.MODES_FILE = os.path.join(cfg, "modes.json")
+    mod.RESTORE_DIR = os.path.join(home, "ai", "backups", "restore-points")
+    mod.DISPLAY_FILE = os.path.join(cfg, "display.json")
+    mod.DOCTOR_FILE = os.path.join(cfg, "last-doctor.txt")
+    mod.INHIBIT_STATE = os.path.join(cfg, "inhibit.pid")
+    mod.NIGHT_STATE = os.path.join(cfg, "night.json")
+
+def _int_write(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(data if isinstance(data, bytes) else data.encode())
+    return path
+
+def _int_json(path):
+    with open(path) as f:
+        return json.load(f)
+
+def _int_inputs(*items):
+    return "\n".join(str(x) for x in items) + "\n"
+
+def _int_events(cfg):
+    path = os.path.join(cfg, "black-box.jsonl")
+    if not os.path.exists(path):
+        return []
+    out = []
+    for line in open(path):
+        try:
+            out.append(json.loads(line))
+        except Exception:
+            pass
+    return out
+
+# --- smoke: launch/quit, then every main number in ONE launch --------------
+_home, _cfg, _env = _int_home("launch")
+r, _calls = run_menu("0\n", extra=_env)
+_int_check("smoke", "completed deck launches and quits clean (plain pipe)",
+           r.returncode == 0 and "MiTSUMi" in r.stdout
+           and "m modes  / find  c continue  e extras  h help" in r.stdout
+           and "\033" not in r.stdout and r.stdout.isascii(), r.stdout[-700:])
+
+_home, _cfg, _env = _int_home("main-sweep")
+_int_write(os.path.join(_home, ".local", "bin", "ai-foo"), "#!/bin/bash\n")
+r, _calls = run_menu(_int_inputs(
+    1, "",                         # ai-nike, pause
+    2, "",                         # ai-bedtime, pause
+    3, "b", "",                    # picker back; non-tty pause
+    4, "",                         # ai-load, pause
+    5, "",                         # guide report, pause
+    6, "", "",                     # quick card blank cancels, pause
+    7, "",                         # ai-makecard
+    8, "",                         # ai-innkeeper (down)
+    9, "",                         # fine-tune status
+    10, 1, "",                     # ai-import --scan, pause
+    11, "/rocinante", 1, "",       # ai-load --plan, pause
+    12, "",                        # ai-models
+    13, "b",                       # model tools
+    14, "",                        # Doctor report
+    15, "b",                       # machine
+    16, "",                        # ai-gpu
+    17, "b",                       # services
+    18, "b",                       # system tools
+    19, "", "",                    # backup Enter=no, pause
+    20, "", "",                    # stop everything Enter=no, pause
+    0), extra=_env)
+_int_main_ids = [e.get("data", {}).get("id") for e in _int_events(_cfg)]
+_int_check("smoke", "one launch dispatches main 1-20, numbers unmoved",
+           r.returncode == 0 and all(("main-%d" % n) in _int_main_ids
+                                     for n in range(1, 21)),
+           repr((_int_main_ids, r.stderr)))
+_int_check("smoke", "main sweep external argv exact and in order",
+           _calls == [["ai-nike"], ["ai-bedtime"], ["ai-load"],
+                      ["ai-makecard"], ["ai-innkeeper"],
+                      ["ai-import", "--scan"],
+                      ["ai-load", "--plan", "Rocinante-12B-v1.1.Q5_K_M.gguf"],
+                      ["ai-models"], ["ai-gpu"]], repr(_calls))
+_int_check("smoke", "main sweep screens render (picker/guide/tools/Doctor)",
+           all(x in r.stdout for x in (
+               "Pick a model", "Which model for what", "status only",
+               "MODEL TOOLS", "MiTSUMi Doctor (read-only)", "MACHINE",
+               "SERVICES", "SYSTEM TOOLS")), r.stdout[-1200:])
+_int_check("smoke", "main sweep Enter=no keeps backup and services alone",
+           "Skipped." in r.stdout and "Kept running." in r.stdout
+           and not os.path.isdir(os.path.join(_home, "ai", "backups"))
+           and ["ai-stop"] not in _calls, r.stdout[-700:])
+
+# --- smoke: every machine submenu row, safe answers only -------------------
+_home, _cfg, _env = _int_home("machine-sweep")
+r, _calls = run_menu(_int_inputs(
+    15,
+    1, "b", "",                    # sound back, pause
+    2, "", "",                     # bluetooth, mic Enter=no, pause
+    3, 2, "", "", 3, "", "", 4, "", "", "b",  # GPU cap rows; free card below
+    4, "", "",                     # UPS Enter=no
+    5, "",                         # displays report
+    6, "b", "",                    # night back
+    7, 1, "", "", 2, "", 3, "", "", "b",  # desktop rescue rows
+    8, "", "",                     # don't sleep Enter=no
+    9, "",                         # network report (loopback fakes)
+    10, "", "",                    # speed Enter=no
+    11, "", "",                    # SMART Enter=no
+    "b", 0), extra=_env)
+_int_check("smoke", "machine submenu: every row enters and returns",
+           r.returncode == 0 and all(x in r.stdout for x in (
+               "bluez_sink.headset", "Connected Bluetooth", "Power cap:",
+               "UPS cyberpower:", "Samsung C27F390", "Brightness now:",
+               "DESKTOP RESCUE", "Keep-awake:", "Local IP:", "Egress:",
+               "MACHINE")), r.stdout[-1400:])
+_int_check("smoke", "machine sweep safe answers change nothing",
+           not tool_has("set-sink-mute") and not tool_has("-pl")
+           and not tool_has("plasma-plasmashell") and not tool_has("smartctl")
+           and not tool_has("parecord") and not tool_has("brightness.30")
+           and not os.path.exists(os.path.join(_cfg, "inhibit.pid")),
+           repr(tool_calls()))
+# Isolated so a crash here cannot hide the rest of the machine sweep.
+r, _calls = run_menu(_int_inputs(15, 3, 1, "", "b", "b", 0), extra=_env)
+_int_check("smoke", "GPU free-the-card with no compute processes",
+           r.returncode == 0 and "No GPU compute processes" in r.stdout,
+           r.stderr or r.stdout[-500:])
+
+# --- smoke: model tools, services rows, system tools in one launch ---------
+_home, _cfg, _env = _int_home("system-sweep")
+_int_write(os.path.join(_home, "ai", "models", "a.gguf"), b"SAME" * 500)
+_int_write(os.path.join(_home, "ai", "models", "b.gguf"), b"SAME" * 500)
+r, _calls = run_menu(_int_inputs(
+    13, 1, "", 2, "", 3, "", "b",  # hogs / dupes / bench-down
+    17, 1, "b", 2, "b", 3, "b", 4, "", "", 5, "b", "b",
+    18, 1, "", 2, "", 3, "", "", 4, "", 5, "", 6, "", "", "b",
+    0), extra=_env)
+_int_check("smoke", "model/services/system submenus: every row returns",
+           r.returncode == 0 and all(x in r.stdout for x in (
+               "deletes nothing", "duplicate set", "Kobold is down",
+               "no known launcher", "5001", "Check only", "booted",
+               "something broke", "OOM", "old-box")), r.stdout[-1400:])
+_int_check("smoke", "system sweep confirms default no (pin/rm/unload)",
+           not tool_has("pin", "0")
+           and not any(c[:2] == ["podman", "rm"] for c in tool_calls())
+           and not any(c[:2] == ["ollama", "stop"] for c in tool_calls())
+           and os.path.exists(os.path.join(_home, "ai", "models", "b.gguf")),
+           repr(tool_calls()))
+
+# --- smoke: extras list and each new screen's clean exit -------------------
+# Phone remote is exercised directly on 127.0.0.1 below instead of letting
+# its menu probe for a LAN address in a test.
+_home, _cfg, _env = _int_home("extras-sweep")
+r, _calls = run_menu(_int_inputs(
+    "e",
+    1, "b",                        # palette
+    2, "b",                        # continue (picked model)
+    3, "b",                        # modes
+    4, "",                         # Doctor fix: Enter = fix none
+    5, "b",                        # profiles
+    6, "b",                        # downloads
+    8, "b",                        # black box
+    9, "b",                        # restore points
+    10, "b",                       # model memory
+    11, "",                        # attract plain message, pause
+    12, "",                        # idle setting blank cancels
+    13, "b",                       # display/output
+    14, "",                        # help
+    "b", 0), extra=_env)
+_int_check("smoke", "extras: palette/continue/modes/fix/profiles/downloads",
+           r.returncode == 0 and all(x in r.stdout for x in (
+               "EXTRAS", "PALETTE", "CONTINUE", "ONE-TAP MODES",
+               "DOCTOR - FIX IT", "CHARACTER / SESSION PROFILES",
+               "HF DOWNLOADS")), r.stdout[-1400:])
+_int_check("smoke", "extras: black box/restore/memory/attract/display/help",
+           all(x in r.stdout for x in (
+               "BLACK BOX", "RESTORE POINTS", "MODEL MEMORY",
+               "Attract needs a color terminal", "DISPLAY / OUTPUT",
+               "MiTSUMi KEYS")) and _calls == [], r.stdout[-1200:])
+r, _calls = run_menu(_int_inputs("h", "", "d", "b", "a", "", "m", "b", 0),
+                     extra=_env)
+_int_check("smoke", "top-level h/d/a/m keys, plain attract stays plain",
+           r.returncode == 0 and "model prune stays parked" in r.stdout
+           and "\033" not in r.stdout and r.stdout.isascii(), r.stdout[-700:])
+
+# --- integration: palette seams ---------------------------------------------
+_home, _cfg, _env = _int_home("palette")
+r, _calls = run_menu(_int_inputs("/sound", 1, "b", "", 0), extra=_env)
+_int_check("integration", "palette /sound top row is Sound, back is clean",
+           r.returncode == 0 and "Default:" in r.stdout
+           and "bluez_sink.headset" in r.stdout and _calls == [],
+           r.stdout[-800:])
+r, _calls = run_menu(_int_inputs("/doctor", 1, "", 0), extra=_env)
+_int_check("integration", "palette /doctor runs main Doctor, saves report",
+           "MiTSUMi Doctor (read-only)" in r.stdout
+           and "end Doctor" in open(os.path.join(_cfg, "last-doctor.txt")).read(),
+           r.stdout[-800:])
+r, _calls = run_menu(_int_inputs("/rocinante", 1, 3, "", "b", 0), extra=_env)
+_int_check("integration", "palette model -> details -> plan, picked untouched",
+           _calls == [["ai-load", "--plan", "Rocinante-12B-v1.1.Q5_K_M.gguf"]]
+           and open(STATE).read().strip() == "unholy-v2-13b.Q4_K_M.gguf"
+           and "Prune stays parked" in r.stdout, repr(_calls) + r.stdout[-600:])
+r, _calls = run_menu(_int_inputs("/rm -rf everything", "b", 0), extra=_env)
+_int_check("regression", "palette typed text is search only, never a command",
+           r.returncode == 0 and _calls == [], repr(_calls))
+
+# --- integration: model memory survives a restart ---------------------------
+_home, _cfg, _env = _int_home("memory")
+r, _calls = run_menu(_int_inputs(
+    "/rocinante", "*1", 1, 2, 2, 5, 4, "integration favourite", "b", "b", 0),
+    extra=_env)
+_int_mem = _int_json(os.path.join(_cfg, "model-memory.json"))
+_int_entry = next(iter(_int_mem.get("models", {}).values()), {})
+_int_deck = _int_json(os.path.join(_cfg, "deck.json"))
+_int_check("integration", "palette favorite + rating + note saved privately",
+           _int_entry.get("favorite") is True and _int_entry.get("rating") == 5
+           and _int_entry.get("note") == "integration favourite"
+           and "model:Rocinante-12B-v1.1.Q5_K_M.gguf" in _int_deck.get("favorites", [])
+           and _stat.S_IMODE(os.stat(os.path.join(_cfg, "model-memory.json")).st_mode) == 0o600,
+           repr((_int_entry, _int_deck)))
+r, _calls = run_menu(_int_inputs("e", 10, 1, "b", "b", "b", 0), extra=_env)
+_int_check("integration", "model memory remembered list after restart",
+           "Rocinante-12B" in r.stdout and "fav" in r.stdout and "5/5" in r.stdout,
+           r.stdout[-800:])
+
+# --- integration: continue + ai-bedtime metadata contract -------------------
+_home, _cfg, _env = _int_home("continue-bedtime")
+_int_write(os.path.join(_home, "ai", "bedtime", "story-one", "state.json"),
+           json.dumps({"title": "Moon Tram", "style": "cartoon",
+                       "shelf": "draft", "created": "2026-12-15T01:02:03",
+                       "story": "SECRET-STORY-TEXT", "prompt": "SECRET-PROMPT"}))
+_int_write(os.path.join(_home, "ai", "bedtime", "story-one", "story.txt"),
+           "SECRET-STORY-TEXT")
+r, _calls = run_menu(_int_inputs("c", "b", 0), extra=_env)
+_int_check("integration", "continue bedtime is whitelisted metadata only",
+           "Bedtime: Moon Tram" in r.stdout and "cartoon" in r.stdout
+           and "SECRET-STORY-TEXT" not in r.stdout
+           and "SECRET-PROMPT" not in r.stdout, r.stdout[-800:])
+r, _calls = run_menu(_int_inputs("c", 2, "", "b", 0), extra=_env)
+_int_check("integration", "continue bedtime launches ai-bedtime with no args",
+           _calls == [["ai-bedtime"]] and "SECRET" not in r.stdout, repr(_calls))
+
+_home, _cfg, _env = _int_home("continue-main")
+r, _calls = run_menu(_int_inputs(16, "", 0), extra=_env)
+r, _calls = run_menu(_int_inputs("c", "b", 0), extra=_env)
+_int_check("integration", "continue resolves a direct main-menu last action",
+           "Last: Status" in r.stdout and "stale:" not in r.stdout,
+           r.stdout.rsplit("CONTINUE", 1)[-1][:500])
+
+# --- integration: modes (cancel, work journey, bedtime contract) ------------
+_home, _cfg, _env = _int_home("modes")
+r, _calls = run_menu(_int_inputs("m", 1, "", "", "b", 0), extra=_env)
+_int_check("integration", "mode plan first; Enter cancels Play untouched",
+           "PLAY MODE - PLAN FIRST" in r.stdout and "Left as-is." in r.stdout
+           and _calls == [], r.stdout[-900:])
+r, _calls = run_menu(_int_inputs("m", 5, "y", "", "b", 0), extra=_env)
+_int_deck = _int_json(os.path.join(_cfg, "deck.json"))
+_int_check("integration", "Work mode journey: status-only, state recorded",
+           "WORK MODE - PLAN FIRST" in r.stdout and "actual status shown" in r.stdout
+           and _calls == [] and _int_deck.get("last_mode") == "work"
+           and _int_deck.get("last_mode_ok") is True, r.stdout[-900:])
+_int_point_mod(_home, _cfg)
+open(STATE, "w").write("unholy-v2-13b.Q4_K_M.gguf\n")
+_int_snap = mod.cockpit_snapshot(_status(), MODELS)
+_int_check("integration", "cockpit snapshot reads run_mode's last_mode",
+           _int_snap.get("mode") == "work", repr(_int_snap))
+
+_home, _cfg, _env = _int_home("mode-bedtime")
+_int_write(os.path.join(_cfg, "modes.json"), json.dumps(
+    {"version": 1, "modes": {"bedtime": {"keep_awake": False}}}))
+r, _calls = run_menu(_int_inputs("m", 2, "y", "", "b", 0), extra=_env)
+_int_check("integration", "Bedtime mode launches ai-bedtime no args, own menu",
+           _calls == [["ai-bedtime"]]
+           and "no story, style, or timer is chosen here" in r.stdout,
+           repr(_calls) + r.stdout[-700:])
+
+# --- integration: Doctor fix cancel + mocked verified repair ----------------
+_home, _cfg, _env = _int_home("doctor-fix")
+_int_env_fix = dict(_env, FAKE_MUTE="no", FAKE_TZ="America/Los_Angeles")
+_int_stale = os.path.join(_cfg, "inhibit.pid")
+_int_write(_int_stale, "999999\n")
+r, _calls = run_menu(_int_inputs("f", 1, "", "", "", 0),
+                     state="Rocinante-12B-v1.1.Q5_K_M.gguf", urls=UP,
+                     extra=_int_env_fix)
+_int_check("integration", "Doctor fix repair Enter=no leaves stale file",
+           "Stale keep-awake pid file" in r.stdout and "Left as-is." in r.stdout
+           and os.path.exists(_int_stale), r.stdout[-1000:])
+r, _calls = run_menu(_int_inputs("f", 1, "y", "", 0),
+                     state="Rocinante-12B-v1.1.Q5_K_M.gguf", urls=UP,
+                     extra=_int_env_fix)
+_int_check("integration", "Doctor fix stale keep-awake repaired + re-probed",
+           not os.path.exists(_int_stale) and "no stale file" in r.stdout
+           and "No findings." in r.stdout, r.stdout[-1000:])
+
+# --- integration: profile configure -> launch -------------------------------
+_home, _cfg, _env = _int_home("profiles")
+r, _calls = run_menu(_int_inputs(
+    "e", 5,
+    2, 1, 1, 7, 24576, "b", "", "b",   # configure MiTSUMi from picked
+    1, 1, "y", "", "b",                # launch it (fake ai-nike)
+    "b", "b", 0),
+    state="Rocinante-12B-v1.1.Q5_K_M.gguf", extra=_env)
+_int_profiles = _int_json(os.path.join(_cfg, "profiles.json"))
+_int_profile = _int_profiles.get("profiles", {}).get("MiTSUMi", {})
+_int_check("integration", "profile configure saves picked/context/voice label",
+           _int_profile.get("model") == "Rocinante-12B-v1.1.Q5_K_M.gguf"
+           and _int_profile.get("context") == 24576
+           and _int_profile.get("voice") == "af_heart", repr(_int_profile))
+_int_check("integration", "profile launch plan -> fake ai-nike, state recorded",
+           _calls == [["ai-nike"]] and "PROFILE MITSUMI - PLAN FIRST" in r.stdout
+           and _int_json(os.path.join(_cfg, "deck.json")).get("last_profile") == "MiTSUMi",
+           repr(_calls) + r.stdout[-800:])
+
+# --- integration: fake HF download across restarts --------------------------
+_home, _cfg, _env = _int_home("downloads")
+_int_hf = os.path.join(TMP, "integration", "hf-fake")
+_int_write(_int_hf, '''#!/usr/bin/env python3
+import json, os, sys
+with open(os.environ["FAKE_TLOG"], "a") as f:
+    f.write(json.dumps(["hf"] + sys.argv[1:]) + "\\n")
+dest = sys.argv[sys.argv.index("--local-dir") + 1]
+path = os.path.join(dest, sys.argv[3])
+os.makedirs(os.path.dirname(path), exist_ok=True)
+open(path, "wb").write(b"FAKE-GGUF" * 100)
+print("fake hf done")
+''')
+os.chmod(_int_hf, 0o755)
+_int_env_dl = dict(_env, AI_HF_BIN=_int_hf)
+r, _calls = run_menu(_int_inputs(
+    "e", 6,
+    1, "owner/model", "model-Q4_K_M.gguf", "", "y", "",
+    2, 1, "y", "",
+    "b", "b", 0), extra=_int_env_dl)
+_int_dl_file = os.path.join(_home, "ai", "downloads", "model-Q4_K_M.gguf")
+_int_deadline = time.time() + 4
+while time.time() < _int_deadline and not os.path.exists(_int_dl_file):
+    time.sleep(0.05)
+_int_hf_calls = [c for c in tool_calls() if c[:1] == ["hf"]]
+_int_check("integration", "download queue -> background fake hf exact argv",
+           os.path.exists(_int_dl_file) and _int_hf_calls == [[
+               "hf", "download", "owner/model", "model-Q4_K_M.gguf",
+               "--local-dir", os.path.join(_home, "ai", "downloads")]],
+           repr((_int_hf_calls, r.stdout[-600:])))
+r, _calls = run_menu(_int_inputs(
+    "e", 6, 4, 1, "", 6, 1, "y", "", "b", "b", 0), extra=_int_env_dl)
+_int_queue = _int_json(os.path.join(_cfg, "downloads.json"))
+_int_rows = _int_queue if isinstance(_int_queue, list) else _int_queue.get("items", [])
+_int_check("integration", "download verified after restart, sha recorded",
+           bool(_int_rows) and _int_rows[0].get("status") == "complete"
+           and bool(_int_rows[0].get("sha256")) and "sha256:" in r.stdout,
+           repr(_int_rows))
+_int_check("integration", "complete GGUF offered to fake ai-import on confirm",
+           _calls == [["ai-import"]], repr(_calls))
+r, _calls = run_menu(_int_inputs(
+    "e", 6, 1, "owner/kokoro", "model.gguf", "", "", "b", "b", 0),
+    extra=_int_env_dl)
+_int_check("regression", "Kokoro download refused at the queue door",
+           "Kokoro/voice downloads are refused" in r.stdout and _calls == [],
+           r.stdout[-700:])
+
+# --- integration: phone remote on loopback, auth + explicit confirm ---------
+_home, _cfg, _env = _int_home("remote")
+_int_point_mod(_home, _cfg)
+_int_saved = {k: getattr(mod, k) for k in
+              ("probe_all", "service_change", "service_is_up", "_inhibit_pid")}
+_int_remote_calls = []
+try:
+    mod.probe_all = lambda: {"kobold": (False, None), "tavern": False,
+                             "kokoro": False, "innkeeper": False,
+                             "ollama": False, "vram": (816, 12288, 11095),
+                             "hog": None}
+    mod.service_is_up = lambda key: False
+    mod._inhibit_pid = lambda: None
+    def _int_service_change(key, action):
+        _int_remote_calls.append((key, action))
+        return True, "%s probed up after %s" % (key, action)
+    mod.service_change = _int_service_change
+    _int_token = "integration-token-1234567890"
+    _int_server = mod.make_remote_server(token=_int_token, host="127.0.0.1", port=0)
+    _int_port = _int_server.server_address[1]
+    _int_thread = threading.Thread(
+        target=lambda: _int_server.serve_forever(poll_interval=0.05), daemon=True)
+    _int_thread.start()
+    def _int_req(method, path, form=None):
+        conn = _int_http.HTTPConnection("127.0.0.1", _int_port, timeout=4)
+        body = _int_urlparse.urlencode(form) if form is not None else None
+        headers = ({"Content-Type": "application/x-www-form-urlencoded"}
+                   if body is not None else {})
+        conn.request(method, path, body=body, headers=headers)
+        resp = conn.getresponse()
+        text = resp.read().decode("utf-8", "replace")
+        conn.close()
+        return resp.status, text
+    try:
+        _int_noauth = _int_req("GET", "/status")
+        _int_auth = _int_req("GET", "/status?t=" + _int_token)
+        _int_base = {"token": _int_token, "action": "service",
+                     "service": "kokoro", "op": "start"}
+        _int_unconfirmed = _int_req("POST", "/action", _int_base)
+        _int_calls_before = list(_int_remote_calls)
+        _int_confirmed = _int_req("POST", "/action",
+                                  dict(_int_base, confirm="yes"))
+        _int_shell = _int_req("POST", "/action",
+                              {"token": _int_token, "action": "shell",
+                               "op": "id", "confirm": "yes"})
+    finally:
+        _int_server.shutdown(); _int_server.server_close()
+        _int_thread.join(timeout=3)
+finally:
+    for _k, _v in _int_saved.items():
+        setattr(mod, _k, _v)
+_int_check("integration", "phone remote loopback: token required, status ok",
+           _int_noauth[0] == 401 and _int_auth[0] == 200
+           and json.loads(_int_auth[1]).get("name") == "MiTSUMi",
+           repr((_int_noauth, _int_auth)))
+_int_check("integration", "phone remote POST needs confirm=yes, then directed",
+           _int_unconfirmed[0] == 400 and _int_calls_before == []
+           and _int_confirmed[0] == 200
+           and _int_remote_calls == [("kokoro", "start")],
+           repr((_int_unconfirmed, _int_confirmed[0], _int_remote_calls)))
+_int_bb_text = open(os.path.join(_cfg, "black-box.jsonl")).read() \
+    if os.path.exists(os.path.join(_cfg, "black-box.jsonl")) else ""
+_int_check("integration", "phone remote refuses shell; token never logged",
+           _int_shell[0] == 400 and _int_token not in _int_bb_text,
+           repr(_int_shell))
+
+# --- integration: black-box undo and restore point journeys -----------------
+_home, _cfg, _env = _int_home("black-box")
+_int_target = os.path.join(_cfg, "profiles.json")
+_int_write(_int_target, json.dumps({"current": "new"}))
+_int_write(os.path.join(_cfg, "black-box.jsonl"), json.dumps({
+    "id": "integration1", "when": "2026-12-15T12:00:00-08:00",
+    "kind": "profile", "summary": "integration-undo profile",
+    "data": {}, "undo": {"type": "json-state", "path": _int_target,
+                         "data": {"current": "old"}}}) + "\n")
+r, _calls = run_menu(_int_inputs(
+    "e", 8, 2, "integration-undo", 1, "y", "", "b", "b", 0), extra=_env)
+_int_check("integration", "black box search -> confirmed JSON undo + .old",
+           _int_json(_int_target) == {"current": "old"}
+           and _int_json(_int_target + ".old") == {"current": "new"}
+           and "JSON restored" in r.stdout, r.stdout[-800:])
+
+_home, _cfg, _env = _int_home("restore")
+_int_write(os.path.join(_home, ".local", "bin", "ai-foo"), "#!/bin/bash\necho one\n")
+os.chmod(os.path.join(_home, ".local", "bin", "ai-foo"), 0o755)
+_int_cfg_file = os.path.join(_cfg, "tags.json")
+_int_write(_int_cfg_file, '{"mine": 1}\n')
+r, _calls = run_menu(_int_inputs(
+    "e", 9, 1, "integration", "y", "", "b", "b", 0), extra=_env)
+_int_points = os.listdir(os.path.join(_home, "ai", "backups", "restore-points")) \
+    if os.path.isdir(os.path.join(_home, "ai", "backups", "restore-points")) else []
+_int_check("integration", "restore point created and manifest-verified",
+           len(_int_points) == 1 and "Verified:" in r.stdout, r.stdout[-800:])
+_int_write(_int_cfg_file, '{"mine": 2}\n')
+r, _calls = run_menu(_int_inputs(
+    "e", 9, 3, 1, "y", "", "b", "b", 0), extra=_env)
+_int_check("integration", "restore preview -> pre-backup, .old, verified",
+           open(_int_cfg_file).read() == '{"mine": 1}\n'
+           and open(_int_cfg_file + ".old").read() == '{"mine": 2}\n'
+           and "Pre-restore point:" in r.stdout
+           and "sha256-checked" in r.stdout, r.stdout[-1000:])
+
+# --- integration: full pick -> mode -> continue journey ---------------------
+_home, _cfg, _env = _int_home("journey")
+r, _calls = run_menu(_int_inputs(
+    3, "/rocinante", 1, "", "",
+    "m", 5, "y", "", "b",
+    "c", "b", 0), extra=_env)
+_int_deck = _int_json(os.path.join(_cfg, "deck.json"))
+_int_check("integration", "journey pick+Work+continue agrees on state",
+           open(STATE).read().strip() == "Rocinante-12B-v1.1.Q5_K_M.gguf"
+           and _int_deck.get("last_mode") == "work"
+           and "Work mode" in r.stdout and "stale:" not in r.stdout,
+           r.stdout[-1000:])
+r, _calls = run_menu(_int_inputs("c", 1, "", "b", 0), extra=_env)
+_int_check("integration", "continue last mode re-plans; Enter still cancels",
+           "WORK MODE - PLAN FIRST" in r.stdout and "Left as-is." in r.stdout
+           and _calls == [], r.stdout[-800:])
+
+# --- PTY: cockpit exact sizes, refresh, attract, idle, pop-out --------------
+_home, _cfg, _env = _int_home("cockpit")
+_int_point_mod(_home, _cfg)
+open(STATE, "w").write("unholy-v2-13b.Q4_K_M.gguf\n")
+_int_cockpit = {"cap": 130.0, "temp": 55.0, "ups": "charge 100%",
+                "disk": "100 GiB free / 500", "picked": "unholy-v2-13b.Q4_K_M",
+                "running": "Rocinante-12B-v1.1.Q5_K_M", "mode": "work",
+                "clock": "Tue 12:00:00", "keep_awake": False}
+for _cols, _rows, _want in ((150, 35, "cockpit"), (190, 46, "cockpit"),
+                            (149, 35, None)):
+    _lines, _meta = mod.main_screen(_status(), MODELS, "a tip", _cols, _rows,
+                                   cockpit=_int_cockpit)
+    _frame = mod.fitted_frame(_lines, " " * _meta["margin"] + "> ", "",
+                              _cols, _rows)
+    _plain = mod._ESC_RE.sub("", "\n".join(_frame))
+    _int_check("PTY", "cockpit exact frame %dx%d (%s)" % (_cols, _rows, _meta["layout"]),
+               len(_frame) == _rows
+               and max(mod.visible_width(x) for x in _frame) <= _cols - 1
+               and ((_meta["layout"] == "cockpit" and "COCKPIT" in _plain
+                     and "Stop everything" in _plain and "Quit" in _plain)
+                    if _want else _meta["layout"] != "cockpit"),
+               repr((_meta, _plain[-500:])))
+
+# _spawn_pty inherits os.environ, so steer its config/refresh only for the
+# spawn and put the process environment back afterwards.
+def _int_spawn(home_cfg, size, refresh=None):
+    saved = {k: os.environ.get(k) for k in ("AI_CONFIG_DIR", "AI_COCKPIT_REFRESH")}
+    os.environ["AI_CONFIG_DIR"] = home_cfg
+    if refresh is not None:
+        os.environ["AI_COCKPIT_REFRESH"] = str(refresh)
+    try:
+        return _spawn_pty(size)
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+_home, _cfg, _env = _int_home("cockpit-pty")
+open(TLOG, "w").close()
+_proc, _master = _int_spawn(_cfg, (190, 46), refresh=0.2)
+try:
+    _int_first = _drain(_master, 1.6)
+    os.write(_master, b"1")
+    _drain(_master, 0.1)
+    _int_refreshed = _drain(_master, 0.9)
+    os.write(_master, b"\x150\n")       # Ctrl-U, then quit
+    _drain(_master, 0.6)
+finally:
+    _proc.wait(timeout=10); os.close(_master)
+_int_check("PTY", "cockpit refresh ticks and preserves partial input",
+           _proc.returncode == 0 and _int_first.count("COCKPIT") >= 2
+           and "COCKPIT" in _int_refreshed and "> 1" in _int_refreshed,
+           repr((_int_first.count("COCKPIT"), _int_refreshed[-500:])))
+
+_home, _cfg, _env = _int_home("attract-pty")
+_proc, _master = _int_spawn(_cfg, (80, 24))
+try:
+    _drain(_master, 1.6)
+    os.write(_master, b"a\n")
+    _int_attract = _drain(_master, 1.8)
+    os.write(_master, b"x")              # any single key wakes
+    _int_woke = _drain(_master, 1.2)
+    os.write(_master, b"0\n")
+    _drain(_master, 0.6)
+finally:
+    _proc.wait(timeout=10); os.close(_master)
+_int_check("PTY", "attract entry, any-key wake, clean exit",
+           _proc.returncode == 0 and "any key wakes" in _int_attract
+           and "selekta // local ai deck" in _int_attract
+           and "Start MiTSUMi" in _int_woke,
+           repr((_int_attract[-500:], _int_woke[-500:])))
+
+# Idle attract's fitted_ask sentinel, at test speed in a real PTY.  The
+# minutes->seconds policy itself is checked directly just below.
+_int_idle_script = os.path.join(TMP, "integration", "idle-pty.py")
+_int_write(_int_idle_script, '''
+import importlib.machinery, importlib.util, sys
+loader = importlib.machinery.SourceFileLoader("deck", sys.argv[1])
+spec = importlib.util.spec_from_loader("deck", loader)
+mod = importlib.util.module_from_spec(spec); loader.exec_module(mod)
+mod.ST.on = True
+c, meta = mod.fitted_ask(lambda c, r: (["idle screen"], {"margin": 0}),
+                         idle_seconds=0.2)
+mod.leave_alt()
+print("IDLE-RESULT", repr(c))
+''')
+_master, _slave = pty.openpty()
+fcntl.ioctl(_slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+_proc = subprocess.Popen([sys.executable, _int_idle_script, MENU],
+                         stdin=_slave, stdout=_slave, stderr=_slave,
+                         env=dict(os.environ, TERM="xterm-256color"),
+                         close_fds=True)
+os.close(_slave)
+_int_idle_out = _drain(_master, 2)
+_proc.wait(timeout=10); os.close(_master)
+_int_check("PTY", "fitted idle sentinel fires with no typed input",
+           _proc.returncode == 0 and "IDLE-RESULT" in _int_idle_out
+           and "idle" in _int_idle_out.split("IDLE-RESULT", 1)[1],
+           repr(_int_idle_out[-400:]))
+_home, _cfg, _env = _int_home("idle-policy")
+_int_point_mod(_home, _cfg)
+_int_write(os.path.join(_cfg, "deck.json"), json.dumps({"attract_idle_minutes": 2}))
+_int_idle_on = mod.attract_idle_seconds()
+_int_write(os.path.join(_cfg, "deck.json"), json.dumps({"attract_idle_minutes": 0}))
+_int_check("regression", "attract idle policy: minutes, off by default value",
+           _int_idle_on == 120 and mod.attract_idle_seconds() == 0)
+
+_home, _cfg, _env = _int_home("palette-popout")
+open(TLOG, "w").close()
+out = run_pty(dict(POP, **_env), inp=b"/doctor\n1\nq\n0\n", size=(120, 36))
+_int_check("PTY", "palette Doctor uses pop-out report, child q closes",
+           tool_has("konsole", "--child-report", "doctor")
+           and "MiTSUMi Doctor" in out
+           and os.path.exists(os.path.join(_cfg, "last-doctor.txt")),
+           out[-800:])
+out = run_pty(dict(_env), inp=b"e\nb\nm\nb\nh\nb\n0\n", size=(80, 24))
+_int_check("PTY", "fitted extras/modes/help at 80x24, screen restored",
+           all(x in out for x in ("EXTRAS", "ONE-TAP MODES", "MiTSUMi KEYS"))
+           and "\033[?1049h" in out and "\033[?1049l" in out, out[-700:])
+out = run_pty(dict(_env), args=("--classic",), inp=b"h\n\n0\n", size=(80, 24))
+_int_check("PTY", "classic display keeps new help scrolling, no alt screen",
+           "MiTSUMi KEYS" in out and "\033[?1049h" not in out, out[-700:])
+
+# --- regression: corrupt / missing state and neighbouring contracts --------
+_home, _cfg, _env = _int_home("corrupt-deck")
+_int_deck_path = os.path.join(_cfg, "deck.json")
+_int_write(_int_deck_path, "{not json")
+r, _calls = run_menu("0\n", extra=_env)
+_int_check("regression", "corrupt deck state launches and quits clean",
+           r.returncode == 0 and open(_int_deck_path).read() == "{not json",
+           r.stdout[-500:] + r.stderr)
+
+_home, _cfg, _env = _int_home("corrupt-configs")
+_int_corrupt = {}
+for _name in ("modes.json", "profiles.json", "downloads.json",
+              "model-memory.json", "display.json"):
+    _int_corrupt[_name] = "{broken " + _name
+    _int_write(os.path.join(_cfg, _name), _int_corrupt[_name])
+_int_write(os.path.join(_cfg, "black-box.jsonl"), "not json\n{also bad\n")
+r, _calls = run_menu(_int_inputs(
+    "m", 5, "", "", "b",
+    "e", 5, 4, "", "b", 6, "b", 8, "b", 10, 1, "", "b", "b",
+    0), extra=_env)
+_int_check("regression", "corrupt modes/profiles/downloads/memory degrade",
+           r.returncode == 0 and "corrupt" in r.stdout
+           and "WORK MODE - PLAN FIRST" in r.stdout, r.stdout[-1400:])
+_int_check("regression", "corrupt configs are left byte-for-byte untouched",
+           all(open(os.path.join(_cfg, n)).read() == v
+               for n, v in _int_corrupt.items()),
+           repr({n: open(os.path.join(_cfg, n)).read() for n in _int_corrupt}))
+
+_home, _cfg, _env = _int_home("missing")
+r, _calls = run_menu(_int_inputs("c", "", "h", "", 0), state=None, extra=_env)
+_int_check("regression", "missing picked/deck/story/card state is plain",
+           r.returncode == 0 and "Nothing to continue yet" in r.stdout
+           and "(none - 3 picks one)" in r.stdout, r.stdout[-800:])
+
+_home, _cfg, _env = _int_home("ai-load")
+_int_point_mod(_home, _cfg)
+_int_models = mod.get_models(refresh=True)
+_int_check("regression", "ai-load --list-json contract fields consumed",
+           len(_int_models) == len(MODELS)
+           and all(all(k in m for k in ("rel", "name", "ctx", "size_bytes"))
+                   for m in _int_models), repr(_int_models[:1]))
+r, _calls = run_menu(_int_inputs(11, "/qwen3-14b", 1, "", 4, "", 0), extra=_env)
+_int_check("regression", "ai-load plan exact, then load no args; state kept",
+           _calls == [["ai-load", "--plan", "qwen3-14b-abliterated-Q4_K_M.gguf"],
+                      ["ai-load"]]
+           and open(STATE).read().strip() == "unholy-v2-13b.Q4_K_M.gguf",
+           repr(_calls))
+r, _calls = run_menu(_int_inputs(2, "", 0), extra=_env)
+_int_check("regression", "ai-bedtime item 2 contract: no arguments ever",
+           _calls == [["ai-bedtime"]], repr(_calls))
+
+_int_bad_load = os.path.join(TMP, "integration", "ai-load-bad")
+_int_write(_int_bad_load, "#!/bin/sh\necho 'not json'\n")
+os.chmod(_int_bad_load, 0o755)
+r, _calls = run_menu("0\n", extra=dict(_env, AI_LOAD_BIN=_int_bad_load))
+_int_check("regression", "ai-load bad JSON: deck still launches clean",
+           r.returncode == 0 and "stale - not in the model list" in r.stdout,
+           r.stdout[-600:] + r.stderr)
+r, _calls = run_menu(_int_inputs(3, "", 0),
+                     extra=dict(_env, AI_LOAD_BIN="/nonexistent-ai-load"))
+_int_check("regression", "ai-load missing: picker says so, no crash",
+           r.returncode == 0 and "ai-load --list-json gave no models" in r.stdout,
+           r.stdout[-600:] + r.stderr)
+
+# --- regression: installer fresh, upgrade, one .old generation -------------
+_int_install_home = os.path.join(TMP, "integration", "install-home")
+os.makedirs(_int_install_home, exist_ok=True)
+def _int_install():
+    env = dict(os.environ); env["HOME"] = _int_install_home
+    return subprocess.run(["bash", os.path.join(HERE, "install.sh")],
+                          capture_output=True, text=True, env=env, timeout=20)
+_int_r = _int_install()
+_int_bin = os.path.join(_int_install_home, ".local", "bin", "ai-menu")
+_int_icfg = os.path.join(_int_install_home, ".config", "ai-model")
+_int_check("regression", "installer fresh: deck executable, tags+guide in",
+           _int_r.returncode == 0 and os.access(_int_bin, os.X_OK)
+           and open(_int_bin, "rb").read() == open(MENU, "rb").read()
+           and open(os.path.join(_int_icfg, "tags.json"), "rb").read()
+               == open(os.path.join(HERE, "tags.json"), "rb").read()
+           and os.path.exists(os.path.join(_int_icfg, "MODEL-GUIDE.md"))
+           and not os.path.exists(_int_bin + ".old"),
+           _int_r.stdout + _int_r.stderr)
+_int_write(_int_bin, "PREVIOUS DECK\n")
+_int_write(os.path.join(_int_icfg, "tags.json"), '{"mine": true}\n')
+_int_write(os.path.join(_int_icfg, "MODEL-GUIDE.md"), "my guide\n")
+_int_write(os.path.join(_int_icfg, "deck.json"), '{"last_mode": "work"}\n')
+_int_write(os.path.join(_int_icfg, "profiles.json"), '{"profiles": {"Mine": {}}}\n')
+_int_r = _int_install()
+_int_check("regression", "installer upgrade: .old first, all config preserved",
+           _int_r.returncode == 0
+           and open(_int_bin + ".old").read() == "PREVIOUS DECK\n"
+           and open(_int_bin, "rb").read() == open(MENU, "rb").read()
+           and open(os.path.join(_int_icfg, "tags.json")).read() == '{"mine": true}\n'
+           and open(os.path.join(_int_icfg, "MODEL-GUIDE.md")).read() == "my guide\n"
+           and open(os.path.join(_int_icfg, "deck.json")).read() == '{"last_mode": "work"}\n'
+           and "Mine" in open(os.path.join(_int_icfg, "profiles.json")).read(),
+           _int_r.stdout + _int_r.stderr)
+_int_r = _int_install()
+_int_check("regression", "installer re-run: .old is one generation only",
+           _int_r.returncode == 0
+           and open(_int_bin + ".old", "rb").read() == open(MENU, "rb").read(),
+           _int_r.stdout + _int_r.stderr)
+
+# Leave the imported module and process environment as neutral as we found
+# them (the final summary needs none of this layer's temp paths).
+_int_reset_mod()
+print("integration layer checks: " + ", ".join(
+    "%s %d" % (k, _INT_COUNTS[k])
+    for k in ("smoke", "integration", "PTY", "regression")))

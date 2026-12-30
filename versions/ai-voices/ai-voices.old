@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""ai-voices: add community Kokoro voice packs to the local
+kokoro-tts container and verify they show up.
+
+  ai-voices              download + install the curated packs
+  ai-voices --list       show packs, install nothing
+  ai-voices --experimental   also try German/Swedish packs
+                             (separate backbones; may sound odd
+                             on the stock model, that's the test)
+
+Packs are .pt style tensors (~510KB). They are copied into the
+container's voices directory, the container restarts, and the
+script checks /v1/audio/voices for each new voice and synthesizes
+one test sentence with the first new voice. Nothing else changes;
+delete a .pt from the container to remove a voice.
+"""
+import argparse
+import json
+import subprocess
+import sys
+import time
+import urllib.request
+import zipfile
+from pathlib import Path
+
+HF = "https://huggingface.co/{repo}/resolve/main/{file}"
+# (repo, file in repo, installed voice id)
+PACKS = [
+    ("Sethblocks/KokoroVoices", "af_mika.pt", "af_mika"),
+    ("Sethblocks/KokoroVoices", "af_mrs_claus.pt", "af_mrs_claus"),
+    ("Sethblocks/KokoroVoices", "am_andy.pt", "am_andy"),
+    ("Sethblocks/KokoroVoices", "am_dylan.pt", "am_dylan"),
+    ("Sethblocks/KokoroVoices", "heart_young.pt", "af_heart_young"),
+    ("dynafire/kokoro-evovoice-voices",
+     "voices/af_nicole_rmfi.pt", "af_nicole_rmfi"),
+    ("dynafire/kokoro-evovoice-voices",
+     "voices/af_nicole_rmhq.pt", "af_nicole_rmhq"),
+]
+EXPERIMENTAL = [
+    ("kikiri-tts/kikiri-german-victoria", "voices/victoria.pt",
+     "df_victoria"),
+    ("kikiri-tts/kikiri-german-martin", "voices/martin.pt",
+     "dm_martin"),
+    ("Joakim/kokoro-sv-voices", "voices/Alice.pt", "sf_alice"),
+    ("Joakim/kokoro-sv-voices", "voices/Greta.pt", "sf_greta"),
+    ("Joakim/kokoro-sv-voices", "voices/Lars.pt", "sm_lars"),
+    ("Joakim/kokoro-sv-voices", "voices/Viktor.pt", "sm_viktor"),
+]
+CONTAINER = "kokoro-tts"
+API = "http://127.0.0.1:8880"
+
+
+def run(cmd, check=True):
+    print("+", " ".join(cmd))
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.stdout.strip():
+        print(result.stdout.strip())
+    if check and result.returncode != 0:
+        print(result.stderr.strip(), file=sys.stderr)
+        raise SystemExit("failed: %s" % " ".join(cmd))
+    return result
+
+
+def download(repo, file, dest):
+    url = HF.format(repo=repo, file=file)
+    print("downloading %s" % url)
+    request = urllib.request.Request(
+        url, headers={"User-Agent": "ai-voices/1.0"})
+    with urllib.request.urlopen(request, timeout=60) as response:
+        data = response.read()
+    if len(data) < 100_000:
+        raise SystemExit("%s is only %d bytes, not a voice pack"
+                         % (file, len(data)))
+    dest.write_bytes(data)
+    # .pt files are zip archives; a corrupt/truncated download
+    # fails here instead of inside the container.
+    if not zipfile.is_zipfile(dest):
+        raise SystemExit("%s is not a valid .pt (zip) file" % file)
+    print("  ok, %d bytes" % len(data))
+
+
+def container_voices_dir():
+    # The real packs live in a versioned subdir (voices/v1_0);
+    # the parent dir is not scanned. Find where .pt files are.
+    result = run(["podman", "exec", CONTAINER, "sh", "-c",
+                  "find /app -name '*.pt' -path '*voices*' "
+                  "-printf '%h\\n' | sort | uniq -c | sort -rn "
+                  "| head -1 | awk '{print $2}'"], check=False)
+    found = result.stdout.strip().splitlines()
+    if found and "/" in found[-1]:
+        return found[-1].rsplit("/", 1)[0]
+    for path in ("/app/api/src/voices/v1_0", "/app/api/src/voices",
+                 "/app/voices"):
+        result = run(["podman", "exec", CONTAINER, "test", "-d", path],
+                     check=False)
+        if result.returncode == 0:
+            return path
+    raise SystemExit("could not find a voices directory in %s; "
+                     "is it running? podman ps" % CONTAINER)
+
+
+def api_voices():
+    with urllib.request.urlopen(API + "/v1/audio/voices",
+                                timeout=10) as response:
+        data = json.load(response)
+    voices = data.get("voices") or data
+    names = []
+    for item in voices:
+        names.append(item["id"] if isinstance(item, dict) else item)
+    return names
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--list", action="store_true")
+    parser.add_argument("--experimental", action="store_true")
+    args = parser.parse_args()
+    packs = PACKS + (EXPERIMENTAL if args.experimental else [])
+    if args.list:
+        for repo, file, voice in packs:
+            print("%-18s %s/%s" % (voice, repo, file))
+        return 0
+    run(["podman", "inspect", CONTAINER], check=False)
+    voices_dir = container_voices_dir()
+    print("container voices dir:", voices_dir)
+    before = set(api_voices())
+    print("%d voices before" % len(before))
+    staging = Path.home() / "ai" / "voice-packs"
+    staging.mkdir(parents=True, exist_ok=True)
+    installed = []
+    for repo, file, voice in packs:
+        dest = staging / (voice + ".pt")
+        if not dest.exists():
+            download(repo, file, dest)
+        run(["podman", "cp", str(dest),
+             "%s:%s/%s.pt" % (CONTAINER, voices_dir, voice)])
+        installed.append(voice)
+    print("restarting %s..." % CONTAINER)
+    run(["podman", "restart", CONTAINER])
+    for _ in range(30):
+        try:
+            after = set(api_voices())
+            break
+        except Exception:
+            time.sleep(2)
+    else:
+        raise SystemExit("Kokoro API did not come back on %s" % API)
+    print("%d voices after" % len(after))
+    missing = [v for v in installed if v not in after]
+    for voice in installed:
+        print("  %-18s %s" % (voice,
+                              "MISSING" if voice in missing else "ok"))
+    if missing:
+        print("Missing voices usually mean this Kokoro-FastAPI "
+              "build only serves its bundled list. The .pt files "
+              "are in the container; tell PiCKLE and we switch to "
+              "a bind-mounted voices dir.")
+        return 1
+    # One real synthesis with the first new voice.
+    payload = json.dumps({
+        "model": "kokoro", "voice": installed[0],
+        "input": "Hello, I am a new voice in your bedtime picker.",
+        "response_format": "wav"}).encode()
+    request = urllib.request.Request(
+        API + "/v1/audio/speech", data=payload,
+        headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(request, timeout=60) as response:
+        audio = response.read()
+    print("test synthesis with %s: %d bytes of wav"
+          % (installed[0], len(audio)))
+    print("Done. New voices are in ai-bedtime's flat picker; "
+          "filter by name, e.g. mika, claus, dylan.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

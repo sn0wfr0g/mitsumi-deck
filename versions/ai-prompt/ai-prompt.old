@@ -1,0 +1,1347 @@
+#!/usr/bin/env python3
+"""ai-prompt -- a standalone local prompt generator.
+
+Turns a story, a rough concept, or tags alone into a reusable prompt
+(title, main prompt, seed, cast/world notes, tags, custom notes) for
+whatever purpose you name: a bedtime story, a roleplay opening, a
+character, an image, a writing prompt, anything. It uses the model
+KoboldCpp already has loaded and never loads, stops, or switches one.
+ai-bedtime is only an optional consumer: "Send to ai-bedtime" hands
+the finished prompt to its existing CLI, and nothing here modifies it.
+
+Saved prompts live under ~/ai/prompts/ as JSON; exports land in
+~/ai/prompts/exports/. Nothing is ever silently overwritten.
+"""
+
+import argparse
+import json
+import os
+import random
+import re
+import select
+import shutil
+import subprocess
+import sys
+import textwrap
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+
+KOBOLD_URL = os.environ.get("AI_KOBOLD_URL",
+                            "http://127.0.0.1:5001").rstrip("/")
+PROMPTS_DIR = Path(os.environ.get(
+    "AI_PROMPT_DIR", os.path.expanduser("~/ai/prompts")))
+BEDTIME_DIR = Path(os.environ.get(
+    "AI_BEDTIME_DIR", os.path.expanduser("~/ai/bedtime")))
+DEFAULT_PURPOSE = "general story prompt"
+FIDELITIES = ("close", "loose", "inspired-by")
+KEEP_CHOICES = ("cast", "world", "plot", "vibe only")
+RESULT_FIELDS = ("title", "prompt", "seed", "notes", "tags",
+                 "custom_prompt")
+# ai-bedtime caps its tags field at 500 chars; the handoff keeps the
+# full text in --custom-prompt, so nothing is silently lost there.
+BEDTIME_TAGS_LIMIT = 500
+
+
+class PromptError(RuntimeError):
+    pass
+
+
+# ---------------------------------------------------------------- HTTP --
+
+def http_json(method, url, payload=None, timeout=5):
+    data = None
+    headers = {"Accept": "application/json"}
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers,
+                                 method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            body = response.read()
+    except urllib.error.HTTPError as exc:
+        detail = exc.read(500).decode("utf-8", "replace").strip()
+        raise PromptError("%s returned HTTP %s%s" %
+                          (url, exc.code, ": " + detail if detail else ""))
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise PromptError("%s did not answer (%s)" % (url, exc))
+    try:
+        return json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise PromptError("%s returned invalid JSON (%s)" % (url, exc))
+
+
+def normalize_model(name):
+    if not name:
+        return None
+    name = str(name).strip().split("/")[-1]
+    if name.lower().endswith(".gguf"):
+        name = name[:-5]
+    return name or None
+
+
+def kobold_status(timeout=2):
+    """(up, model, context_or_None), read-only. Nothing is started,
+    loaded, stopped, or switched, here or anywhere in this tool."""
+    try:
+        data = http_json("GET", KOBOLD_URL + "/api/v1/model",
+                         timeout=timeout)
+    except PromptError:
+        return False, None, None
+    model = data.get("result") if isinstance(data, dict) else None
+    if not model:
+        try:
+            models = http_json("GET", KOBOLD_URL + "/v1/models",
+                               timeout=timeout)
+            model = models["data"][0]["id"]
+        except Exception:
+            model = None
+    context = None
+    try:
+        cfg = http_json("GET",
+                        KOBOLD_URL + "/api/v1/config/max_context_length",
+                        timeout=timeout)
+        if isinstance(cfg, dict):
+            for key in ("value", "result", "max_context_length"):
+                if isinstance(cfg.get(key), (int, float)):
+                    context = int(cfg[key])
+                    break
+    except Exception:
+        pass
+    return True, normalize_model(model), context
+
+
+def require_kobold():
+    up, model, context = kobold_status()
+    if not up:
+        raise PromptError(
+            "KoboldCpp is down. Nothing was loaded or switched -- "
+            "start a model first (for example with ai-load), then retry.")
+    return model, context
+
+
+def kobold_generate(prompt, context=None, max_length=650,
+                    temperature=0.85, say=None):
+    """One generation from the loaded model, bounded HTTP retries."""
+    payload = {
+        "prompt": prompt,
+        "max_length": int(max_length),
+        "temperature": float(temperature),
+        "top_p": 0.94,
+        "top_k": 60,
+        "rep_pen": 1.05,
+        "rep_pen_range": 512,
+        "sampler_seed": random.randrange(1, 2 ** 31 - 1),
+        "stop_sequence": ["\nUser:", "\nHuman:", "\nSystem:",
+                          "<|im_end|>", "</s>"],
+        "trim_stop": True,
+    }
+    if context:
+        payload["max_context_length"] = int(context)
+    last = None
+    for attempt in range(3):
+        try:
+            data = http_json(
+                "POST", KOBOLD_URL + "/api/v1/generate", payload,
+                timeout=float(os.environ.get(
+                    "AI_PROMPT_GENERATE_TIMEOUT", "300")))
+            try:
+                return str(data["results"][0]["text"])
+            except (KeyError, IndexError, TypeError):
+                raise PromptError(
+                    "KoboldCpp generation response had no results[0].text")
+        except PromptError as exc:
+            last = exc
+            if attempt < 2:
+                if say:
+                    say("  Kobold hiccup (%s); retry %d of 2..."
+                        % (exc, attempt + 1))
+                time.sleep(0.3 * (attempt + 1))
+    raise last
+
+
+# ------------------------------------------------------------- chunking --
+
+def chunk_chars(context):
+    """Source characters per call, conservative for the loaded context:
+    roughly 3 chars/token, with room for instructions and the reply."""
+    ctx = int(context or 4096)
+    return max(2500, min(26000, (ctx - 1400) * 3))
+
+
+def chunk_text(text, limit):
+    """Split on paragraph, then sentence, then word boundaries.
+    Every character of source lands in some chunk: no truncation."""
+    text = str(text or "").strip()
+    if not text:
+        return []
+    if len(text) <= limit:
+        return [text]
+    chunks, rest = [], text
+    while len(rest) > limit:
+        window = rest[:limit]
+        cut = max(window.rfind("\n\n"), window.rfind("\n"))
+        if cut < limit // 3:
+            ends = [m.end() for m in re.finditer(r"[.!?][\"')\]]*\s",
+                                                 window)]
+            cut = ends[-1] if ends and ends[-1] >= limit // 3 else -1
+        if cut < limit // 3:
+            cut = window.rfind(" ")
+        if cut <= 0:
+            cut = limit
+        chunks.append(rest[:cut].strip())
+        rest = rest[cut:].strip()
+    if rest:
+        chunks.append(rest)
+    return [c for c in chunks if c]
+
+
+_SUMMARY_RULES = (
+    "Summarize and transform; never reproduce long passages verbatim. "
+    "Keep names, cast, places, relationships, open threads, tone, and "
+    "what actually happens. Invent nothing. Any sexual content is "
+    "noted only between unambiguously adult, consenting characters.")
+
+
+def _summarize_piece(text, context, say, label):
+    prompt = ("You are condensing source material for a prompt "
+              "generator. " + _SUMMARY_RULES +
+              "\n\nReply with the summary only, compact but complete."
+              "\n\nSource (%s):\n%s\n\nSummary:\n" % (label, text))
+    out = kobold_generate(prompt, context, max_length=420,
+                          temperature=0.25, say=say).strip()
+    if not out:
+        raise PromptError("the model returned an empty summary for %s"
+                          % label)
+    return out
+
+
+def summarize_story(text, context=None, say=print):
+    """Whole story in, one cached summary out. Long stories are
+    chunked to the loaded context and folded down in rounds, with a
+    progress line per call; nothing is silently truncated."""
+    limit = chunk_chars(context)
+    chunks = chunk_text(text, limit)
+    if not chunks:
+        raise PromptError("that story has no text in it.")
+    if len(chunks) == 1 and len(chunks[0]) <= limit // 2:
+        say("  Reading the story...")
+        return _summarize_piece(chunks[0], context, say, "the story")
+    summaries = []
+    for number, chunk in enumerate(chunks, 1):
+        say("  Reading story chunk %d of %d..." % (number, len(chunks)))
+        summaries.append(_summarize_piece(
+            chunk, context, say, "chunk %d of %d" % (number, len(chunks))))
+    joined = "\n\n".join(summaries)
+    round_number = 1
+    while len(joined) > max(3000, limit // 2):
+        pieces = chunk_text(joined, limit)
+        say("  Folding %d summaries together (round %d)..."
+            % (len(pieces), round_number))
+        joined = "\n\n".join(
+            _summarize_piece(p, context, say,
+                             "summary group %d" % (i + 1))
+            for i, p in enumerate(pieces))
+        round_number += 1
+        if round_number > 6:  # bounded; a fat summary still generates
+            break
+    return joined
+
+
+# ----------------------------------------------------------- generation --
+
+def clean_requested(inputs):
+    text = " ".join(str(inputs.get(k) or "") for k in
+                    ("tags", "focus", "avoid", "twist", "tone",
+                     "source_tags")).lower()
+    nonsexual = bool(re.search(r"nonsexual|no sex\b|no sexual", text))
+    clean = bool(re.search(
+        r"clean language|keep it clean|completely clean|no profanity|"
+        r"no swearing|family[- ]friendly|no crude|\bclean\b", text))
+    return clean, nonsexual
+
+
+def _direction_lines(inputs):
+    lines = []
+    for key, label in (("title", "Title"), ("cast", "Cast"),
+                       ("setting", "Setting"),
+                       ("purpose", "Purpose"), ("tags", "Tags"),
+                       ("focus", "Focus on"), ("voice", "Voice"),
+                       ("beats", "Beats"), ("optional", "Optional"),
+                       ("avoid", "Avoid"), ("twist", "Twist/change"),
+                       ("aftermath", "Aftermath"),
+                       ("tone", "Custom prompt/tone"),
+                       ("length", "Length"), ("story", "Story")):
+        value = str(inputs.get(key) or "").strip()
+        if value:
+            lines.append("%s: %s" % (label, value))
+    if inputs.get("source") == "story":
+        lines.append("Fidelity: %s" % (inputs.get("fidelity") or "loose"))
+        keep = inputs.get("keep") or ["cast", "world"]
+        lines.append("Keep: %s" % ", ".join(keep))
+    return lines
+
+
+def build_generator_prompt(inputs, material, variant=0, repair=""):
+    purpose = str(inputs.get("purpose") or "").strip() or DEFAULT_PURPOSE
+    clean, nonsexual = clean_requested(inputs)
+    guards = ("Any sexual content stays between unambiguously adult, "
+              "consenting characters.")
+    if nonsexual:
+        guards += (" The user asked for nonsexual: that overrides the "
+                   "source, tags, tone, and anything you would add.")
+    if clean:
+        guards += (" The user asked for clean: keep language and "
+                   "situations clean, overriding the source and tone.")
+    story_rules = ""
+    if inputs.get("source") == "story":
+        story_rules = (
+            "\nThe material is a summary of an existing story. Build a "
+            "fresh prompt from it at the stated fidelity, keeping only "
+            "what Keep names; summarize and transform, never reproduce "
+            "long passages verbatim.")
+    prompt = (
+        "You are a prompt generator. Build one reusable prompt for "
+        "this purpose: %s.\n%s%s\n\n"
+        "User directions (every one must be honored):\n%s\n\n"
+        "Material:\n%s\n\n"
+        "Reply with ONLY these labeled fields, each label at the start "
+        "of a line, no commentary before or after:\n"
+        "TITLE: a short title\n"
+        "PROMPT: the main ready-to-paste prompt for the purpose\n"
+        "SEED: one compact story/concept seed paragraph\n"
+        "NOTES: cast and world notes, semicolons between entries "
+        "(or 'none' if the purpose needs no cast)\n"
+        "TAGS: short comma-separated tags\n"
+        "CUSTOM_PROMPT: tone, rhythm, and steering notes\n"
+        "END\n" % (purpose, guards, story_rules,
+                   "\n".join("- " + l for l in _direction_lines(inputs))
+                   or "- (none)",
+                   material))
+    if variant:
+        prompt += ("\nThis is reroll %d: make a genuinely different "
+                   "take, not a rewording.\n" % variant)
+    if repair:
+        prompt += ("\nYour previous reply could not be parsed. Reply "
+                   "again with ONLY the labeled fields above, nothing "
+                   "else. Previous reply began:\n%s\n" % repair[:1200])
+    return prompt
+
+
+_LABELS = ("TITLE", "PROMPT", "SEED", "NOTES", "TAGS", "CUSTOM_PROMPT",
+           "CUSTOM PROMPT")
+
+
+def parse_generated(raw):
+    """Tolerant parser: JSON if the model went there, else labeled
+    fields with markdown, chatter, and wrapped lines forgiven.
+    Returns a result dict, or None if there is no usable prompt/seed."""
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    fields = {}
+    start, end = text.find("{"), text.rfind("}")
+    if start >= 0 and end > start:
+        try:
+            data = json.loads(text[start:end + 1])
+            if isinstance(data, dict):
+                for key, value in data.items():
+                    name = re.sub(r"[^a-z]+", "_", str(key).lower()).strip("_")
+                    if name in RESULT_FIELDS and str(value).strip():
+                        fields[name] = ("; ".join(str(v) for v in value)
+                                        if isinstance(value, list)
+                                        else str(value).strip())
+        except (json.JSONDecodeError, ValueError):
+            fields = {}
+    if not (fields.get("prompt") or fields.get("seed")):
+        fields = {}
+        pattern = re.compile(
+            r"(?im)^[\s#>*\-]*\**(%s)\**\s*[:\-]\s*"
+            % "|".join(_LABELS))
+        hits = list(pattern.finditer(text))
+        for i, hit in enumerate(hits):
+            name = hit.group(1).upper().replace(" ", "_").lower()
+            stop = hits[i + 1].start() if i + 1 < len(hits) else len(text)
+            value = text[hit.end():stop]
+            value = re.split(r"(?im)^\s*END\s*$", value)[0]
+            value = " ".join(value.replace("**", "").split()).strip("` ")
+            if value and name not in fields:
+                fields[name] = value
+    if not (fields.get("prompt") or fields.get("seed")):
+        return None
+    if len(fields.get("prompt") or fields.get("seed") or "") < 25:
+        return None
+    result = {k: str(fields.get(k) or "").strip() for k in RESULT_FIELDS}
+    result["prompt"] = result["prompt"] or result["seed"]
+    result["seed"] = result["seed"] or result["prompt"]
+    if result["notes"].lower() in ("none", "n/a", "-"):
+        result["notes"] = ""
+    result["title"] = " ".join(result["title"].split())[:120] or \
+        " ".join(result["seed"].split()[:7])
+    return result
+
+
+def _merge_tags(user, generated, inputs):
+    clean, nonsexual = clean_requested(inputs)
+    seen, kept = set(), []
+    for chunk in (user, generated):
+        for tag in str(chunk or "").split(","):
+            tag = " ".join(tag.split())
+            low = tag.lower()
+            if not tag or low in seen:
+                continue
+            if chunk is generated and (
+                    (nonsexual and re.search(
+                        r"spicy|sexual|erotic|explicit sex", low))
+                    or (clean and re.search(
+                        r"spicy|profanity|crude|foul", low))):
+                continue  # clean/nonsexual wins over model tags
+            seen.add(low)
+            kept.append(tag)
+    return ", ".join(kept)
+
+
+def finalize_result(result, inputs):
+    """User directions ride in the persisted custom prompt in full,
+    so focus/avoid/twist/tags can never be lost or truncated away."""
+    result = dict(result)
+    user_tags = ", ".join(t for t in (
+        str(inputs.get("source_tags") or "").strip(),
+        str(inputs.get("tags") or "").strip()) if t)
+    result["tags"] = _merge_tags(user_tags, result.get("tags"), inputs)
+    directions = _direction_lines(
+        dict(inputs, tags=user_tags or inputs.get("tags")))
+    parts = [result.get("custom_prompt") or ""]
+    if directions:
+        parts.append("Generator directions (honor all of these; clean "
+                     "or nonsexual instructions override everything "
+                     "else):\n" + "\n".join("- " + l for l in directions))
+    result["custom_prompt"] = "\n".join(p for p in parts if p).strip()
+    return result
+
+
+def generate_prompt(inputs, material, context=None, say=print, variant=0):
+    """Bounded attempts with a repair nudge; a clear error, inputs
+    intact, if the model will not produce parseable fields."""
+    repair = ""
+    for attempt in range(3):
+        raw = kobold_generate(
+            build_generator_prompt(inputs, material, variant, repair),
+            context, max_length=750,
+            temperature=min(1.05, 0.85 + 0.08 * variant + 0.05 * attempt),
+            say=say)
+        result = parse_generated(raw)
+        if result is not None:
+            return finalize_result(result, inputs)
+        repair = raw
+        if attempt < 2:
+            say("  The model mangled the format; asking again "
+                "(%d of 2)..." % (attempt + 1))
+    raise PromptError(
+        "the loaded model would not return a parseable prompt after "
+        "3 tries. Your inputs are kept -- retry, or load another model.")
+
+
+# --------------------------------------------------------- saved/export --
+
+def slugify(text):
+    slug = re.sub(r"[^a-z0-9]+", "-", str(text).lower()).strip("-")
+    return slug[:48].rstrip("-") or "prompt"
+
+
+def _uniquified(directory, stem, suffix):
+    directory.mkdir(parents=True, exist_ok=True)
+    target = directory / (stem + suffix)
+    number = 2
+    while target.exists():
+        target = directory / ("%s-%d%s" % (stem, number, suffix))
+        number += 1
+    return target
+
+
+def atomic_json(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump(data, handle, indent=2, ensure_ascii=False)
+        handle.write("\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, path)
+
+
+def prompt_document(result, inputs, summary=""):
+    return {
+        "kind": "ai-prompt",
+        "version": 1,
+        "saved": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "result": {k: str(result.get(k) or "") for k in RESULT_FIELDS},
+        "inputs": dict(inputs or {}),
+        # The summary, never the full pasted story: rerolls reuse it.
+        "summary": str(summary or ""),
+    }
+
+
+def save_prompt(result, inputs, summary=""):
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    target = _uniquified(PROMPTS_DIR,
+                         stamp + "-" + slugify(result.get("title")),
+                         ".json")
+    atomic_json(target, prompt_document(result, inputs, summary))
+    return target
+
+
+def saved_prompts():
+    if not PROMPTS_DIR.is_dir():
+        return []
+    rows = []
+    for path in PROMPTS_DIR.glob("*.json"):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(data, dict) and isinstance(data.get("result"), dict):
+            rows.append((path, data))
+    return sorted(rows, key=lambda r: r[0].stat().st_mtime, reverse=True)
+
+
+def load_prompt_file(path):
+    try:
+        data = json.loads(Path(path).expanduser().read_text(
+            encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise PromptError("could not read saved prompt %s: %s"
+                          % (path, exc))
+    if not isinstance(data, dict) or not isinstance(data.get("result"), dict):
+        raise PromptError("%s is not an ai-prompt saved prompt." % path)
+    result = {k: str(data["result"].get(k) or "") for k in RESULT_FIELDS}
+    return result, dict(data.get("inputs") or {}), str(data.get("summary") or "")
+
+
+def render_text(result):
+    lines = [result.get("title") or "Prompt", "",
+             "PROMPT", result.get("prompt") or "", "",
+             "SEED", result.get("seed") or ""]
+    for key, label in (("notes", "CAST/WORLD NOTES"), ("tags", "TAGS"),
+                       ("custom_prompt", "CUSTOM PROMPT / NOTES")):
+        if result.get(key):
+            lines += ["", label, result[key]]
+    return "\n".join(lines).strip() + "\n"
+
+
+def render_markdown(result):
+    lines = ["# %s" % (result.get("title") or "Prompt"), "",
+             "## Prompt", "", result.get("prompt") or "", "",
+             "## Seed", "", result.get("seed") or ""]
+    for key, label in (("notes", "Cast/world notes"), ("tags", "Tags"),
+                       ("custom_prompt", "Custom prompt / notes")):
+        if result.get(key):
+            lines += ["", "## " + label, "", result[key]]
+    return "\n".join(lines).strip() + "\n"
+
+
+def export_prompt(result, inputs, summary, fmt):
+    fmt = {"text": "txt", "plain": "txt", "markdown": "md"}.get(fmt, fmt)
+    if fmt not in ("txt", "md", "json"):
+        raise PromptError("export format must be txt, md, or json.")
+    target = _uniquified(PROMPTS_DIR / "exports",
+                         slugify(result.get("title")), "." + fmt)
+    if fmt == "json":
+        atomic_json(target, prompt_document(result, inputs, summary))
+    else:
+        target.write_text(render_text(result) if fmt == "txt"
+                          else render_markdown(result), encoding="utf-8")
+    return target
+
+
+def copy_clipboard(text):
+    """wl-copy only, only if present. True/False, never an exception."""
+    tool = shutil.which("wl-copy")
+    if not tool:
+        return False
+    try:
+        done = subprocess.run([tool], input=text, text=True, timeout=5)
+        return done.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+# ------------------------------------------------------ bedtime handoff --
+
+def bedtime_bin():
+    found = shutil.which("ai-bedtime")
+    if found:
+        return found
+    beside = Path(os.path.expanduser("~/.local/bin/ai-bedtime"))
+    return str(beside) if beside.is_file() else None
+
+
+def bedtime_argv(result, binary=None):
+    """ai-bedtime's existing CLI only; its code is never touched.
+    Tags are shortened for its 500-char field, with the full text in
+    --custom-prompt. Style custom: never a silent cozy."""
+    tags = " ".join(str(result.get("tags") or "").split())
+    short = tags[:BEDTIME_TAGS_LIMIT]
+    if len(tags) > BEDTIME_TAGS_LIMIT and "," in short:
+        short = short.rsplit(",", 1)[0]
+    custom = "\n".join(p for p in (
+        "Main prompt: " + result["prompt"] if result.get("prompt") else "",
+        "Cast/world notes: " + result["notes"] if result.get("notes") else "",
+        "Full tags: " + tags if tags else "",
+        result.get("custom_prompt") or "") if p)
+    argv = [binary or bedtime_bin() or "ai-bedtime",
+            "--new", "--style", "custom",
+            "--seed", result.get("seed") or result.get("prompt") or "",
+            "--any-model"]
+    if short:
+        argv += ["--tags", short]
+    if custom:
+        argv += ["--custom-prompt", custom]
+    return argv
+
+
+def send_to_bedtime(result, runner=None):
+    binary = bedtime_bin()
+    if not binary:
+        raise PromptError("ai-bedtime was not found on PATH or in "
+                          "~/.local/bin; nothing was launched.")
+    argv = bedtime_argv(result, binary)
+    return (runner or subprocess.run)(argv)
+
+
+# ------------------------------------------------------------ menu bits --
+
+class _Quit(Exception):
+    pass
+
+
+_BACK = object()
+
+
+class _UI:
+    def __init__(self, on, width=None):
+        self.on = bool(on)
+        columns = width or shutil.get_terminal_size((80, 24)).columns
+        self.width = max(40, min(78, columns))
+
+    def _w(self, code, s):
+        return "\033[%sm%s\033[0m" % (code, s) if self.on else s
+
+    def title(self, s): return self._w("1;36", s)
+    def section(self, s): return self._w("1;35", s)
+    def num(self, s): return self._w("1;35", s)
+    def dim(self, s): return self._w("90", s)
+    def white(self, s): return self._w("1;37", s)
+    def up(self, s): return self._w("1;32", s)
+    def fail(self, s): return self._w("1;31", s)
+
+    def trunc(self, s, n=None):
+        n = self.width if n is None else n
+        s = str(s)
+        return s if len(s) <= n else s[:max(0, n - 3)] + "..."
+
+    def item(self, key, label, note=""):
+        head = "  [%s] " % key
+        body = self.trunc(str(label) + ("  " + note if note else ""),
+                          self.width - len(head))
+        if note and "  " in body:
+            label, note = body.rsplit("  ", 1)
+            return self.num(head) + self.white(label) + "  " + self.dim(note)
+        return self.num(head) + self.white(body)
+
+    def bar(self, label):
+        if self.on:
+            head = "▓▒░ %s ░▒▓" % label
+            return (self.section(head)
+                    + self.dim("─" * max(1, self.width - len(head))))
+        head = "==[ %s ]" % label
+        return head + "-" * max(1, self.width - len(head))
+
+    def banner(self, say):
+        tag = "%s MiTSUMi // ai-prompt // prompts for anything %s" % (
+            "░▒▓" if self.on else ".:", "▓▒░" if self.on else ":.")
+        hz = "═" if self.on else "="
+        say(self.title(self.trunc(tag))
+            + self.dim(hz * max(0, self.width - len(tag))))
+
+
+def _ask(ask, prompt):
+    try:
+        return ask(prompt).strip()
+    except (EOFError, KeyboardInterrupt):
+        raise _Quit()
+
+
+_QUICKFIRE_KEYS = {"purpose": "purpose", "tags": "tags",
+                   "focus": "focus", "avoid": "avoid",
+                   "twist": "twist", "tone": "tone",
+                   "custom": "tone", "customprompt": "tone",
+                   # FORMAT SPEC v2 fields
+                   "title": "title", "cast": "cast",
+                   "setting": "setting", "voice": "voice",
+                   "beats": "beats", "optional": "optional",
+                   "aftermath": "aftermath", "length": "length",
+                   "story": "story"}
+
+
+def parse_quickfire(text):
+    """Split ##KEY## tuning directives out of a paste.
+
+    Quickfire template, one paste fills the whole tuning screen:
+        concept here
+        ##PURPOSE## bedtime story
+        ##TAGS## neon, rain
+        ##FOCUS## the radio dial
+        ##AVOID## cars
+        ##TWIST## it is snowing
+        ##TONE## grainy film
+        END
+    Everything before the first directive is the concept; END is
+    optional and ends the block. Unknown ##KEY## stays untouched.
+    Returns (concept, {purpose/tags/focus/avoid/twist/tone}).
+    """
+    text = str(text or "")
+    marks = [(m.start(), m.end(),
+              _QUICKFIRE_KEYS.get(re.sub(r"[^a-z]", "",
+                                         m.group(1).lower())))
+             for m in re.finditer(r"##\s*([A-Za-z ]+?)\s*##", text)]
+    marks = [m for m in marks if m[2]]
+    if not marks:
+        return text.strip(), {}
+    concept = text[:marks[0][0]].strip()
+    found = {}
+    for i, (_start, end, key) in enumerate(marks):
+        stop = marks[i + 1][0] if i + 1 < len(marks) else len(text)
+        value = text[end:stop]
+        value = re.sub(r"(##\s*END\s*##|\bEND)\s*$", "",
+                       value.strip()).strip(" \t\r\n,")
+        if value and value != "-":
+            found[key] = value
+    return concept, found
+
+
+def _heading(ui, say, title):
+    say("")
+    ui.banner(say)
+    say(ui.bar(title.upper()))
+    say("")
+
+
+def _choice(ask, say, count, allow_back=True, default=None):
+    while True:
+        raw = _ask(ask, "  Choice: ")
+        low = raw.lower()
+        if low in ("q", "quit"):
+            raise _Quit()
+        if allow_back and low in ("b", "back"):
+            return None
+        if not raw and default is not None:
+            return default
+        if raw.isdigit() and 1 <= int(raw) <= count:
+            return int(raw)
+        say("  Pick a number from 1 to %d%s, or q to quit."
+            % (count, ", b to go back" if allow_back else ""))
+
+
+def _drain_paste(first):
+    """Join the rest of a multi-line paste into one field.
+
+    A pasted block arrives as many queued lines; without this each
+    newline submits the current field and the remaining lines cascade
+    through the next prompts, skipping them. Only used for real
+    terminal input, never for the story paste (which reads line by
+    line until END) or mocked asks in tests.
+    """
+    parts = [first]
+    try:
+        while select.select([sys.stdin], [], [], 0.05)[0]:
+            line = sys.stdin.readline()
+            if not line:
+                break
+            parts.append(line.rstrip("\n"))
+    except (OSError, ValueError):
+        pass
+    return " ".join(p.strip() for p in parts if p.strip())
+
+
+def _text(ask, say, prompt, required=False):
+    while True:
+        raw = _ask(ask, prompt)
+        if ask is input and sys.stdin.isatty():
+            raw = _drain_paste(raw)
+        if raw.lower() in ("q", "quit"):
+            raise _Quit()
+        if raw.lower() in ("b", "back"):
+            return None
+        if raw or not required:
+            return raw
+        say("  One line is plenty, or b to go back.")
+
+
+def _wrap(ui, say, line):
+    for wrapped in textwrap.wrap(str(line), ui.width - 4) or [""]:
+        say("  " + wrapped)
+
+
+# ---------------------------------------------------------- menu sources --
+
+def bedtime_stories():
+    """(path, title) for Bedtime drafts/library with a transcript."""
+    if not BEDTIME_DIR.is_dir():
+        return []
+    rows = []
+    for path in BEDTIME_DIR.iterdir():
+        if (not path.is_dir() or path.name.startswith(".")
+                or path.name in ("exports", "prompts")
+                or not (path / "story.txt").is_file()):
+            continue
+        title = path.name
+        try:
+            state = json.loads((path / "state.json").read_text(
+                encoding="utf-8"))
+            if isinstance(state, dict) and str(state.get("title") or "").strip():
+                title = str(state["title"]).strip()
+        except Exception:
+            state = {}
+        rows.append((path, title, state if isinstance(state, dict) else {}))
+    return sorted(rows, key=lambda r: (r[0] / "story.txt").stat().st_mtime,
+                  reverse=True)
+
+
+def _pick_paged(ui, ask, say, title, labels):
+    per, page = 8, 0
+    while True:
+        pages = (len(labels) + per - 1) // per
+        page = min(page, pages - 1)
+        shown = labels[page * per:(page + 1) * per]
+        _heading(ui, say, "%s (%d/%d)" % (title, page + 1, pages))
+        for number, label in enumerate(shown, 1):
+            say(ui.trunc("  [%d] %s" % (number, label)))
+        say("  [n] Next    [p] Previous    [b] Back    [q] Quit")
+        say("")
+        raw = _ask(ask, "  Choice: ").lower()
+        if raw in ("q", "quit"):
+            raise _Quit()
+        if raw in ("b", "back"):
+            return None
+        if raw == "n":
+            page = min(page + 1, pages - 1)
+        elif raw == "p":
+            page = max(page - 1, 0)
+        elif raw.isdigit() and 1 <= int(raw) <= len(shown):
+            return page * per + int(raw) - 1
+        else:
+            say("  Pick a number, n/p, b back, or q to quit.")
+
+
+def _story_source(ui, ask, say):
+    """(text, label) or None for back."""
+    while True:
+        _heading(ui, say, "from a story")
+        say(ui.item(1, "Text file"))
+        say(ui.item(2, "Paste text", "END on its own line finishes"))
+        say(ui.item(3, "Bedtime story", "drafts and library"))
+        say("  [b] Back    [q] Quit")
+        say("")
+        choice = _choice(ask, say, 3)
+        if choice is None:
+            return None
+        if choice == 1:
+            raw = _text(ask, say, "  File path: ", required=True)
+            if raw is None:
+                continue
+            path = Path(raw.strip("'\"")).expanduser()
+            try:
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError as exc:
+                say("  Could not read that file: %s" % exc)
+                continue
+            if not text.strip():
+                say("  That file is empty.")
+                continue
+            return text, path.name
+        if choice == 2:
+            _heading(ui, say, "paste the story")
+            say("  Paste it all, then END on its own line.")
+            lines = []
+            while True:
+                line = _ask(ask, "")
+                if line == "END":
+                    break
+                lines.append(line)
+            text = "\n".join(lines).strip()
+            if not text:
+                say("  Nothing pasted.")
+                continue
+            return text, "pasted story"
+        rows = bedtime_stories()
+        if not rows:
+            say("  No Bedtime stories with a transcript found in %s."
+                % BEDTIME_DIR)
+            continue
+        picked = _pick_paged(ui, ask, say, "bedtime stories",
+                             [r[1] for r in rows])
+        if picked is None:
+            continue
+        path, title, state = rows[picked]
+        try:
+            text = (path / "story.txt").read_text(
+                encoding="utf-8", errors="replace")
+        except OSError as exc:
+            say("  Could not read that story: %s" % exc)
+            continue
+        head = "\n".join(p for p in (
+            "Seed: " + str(state.get("seed")) if state.get("seed") else "",
+            "Tags: " + str(state.get("tags")) if state.get("tags") else "",
+        ) if p)
+        if not text.strip() and not head:
+            say("  That story has no text yet.")
+            continue
+        return (head + "\n\n" + text).strip(), title
+
+
+def _options(ui, ask, say, inputs):
+    """Optional fields, Enter skips every one. False for back."""
+    if inputs.get("source") == "story":
+        _heading(ui, say, "story choices")
+        say(ui.item(1, "Close", "same story, fresh prompt"))
+        say(ui.item(2, "Loose", "default"))
+        say(ui.item(3, "Inspired-by", "vibe and bones only"))
+        say("  [Enter] Loose    [b] Back    [q] Quit")
+        say("")
+        choice = _choice(ask, say, 3, default=2)
+        if choice is None:
+            return False
+        inputs["fidelity"] = FIDELITIES[choice - 1]
+        while True:
+            _heading(ui, say, "keep what?")
+            for number, name in enumerate(KEEP_CHOICES, 1):
+                say(ui.item(number, name.capitalize()))
+            say("  Numbers together, like 1 2. Enter keeps cast + world.")
+            say("  [b] Back    [q] Quit")
+            say("")
+            raw = _ask(ask, "  Keep: ")
+            if raw.lower() in ("q", "quit"):
+                raise _Quit()
+            if raw.lower() in ("b", "back"):
+                return False
+            picks = [t for t in re.split(r"[\s,]+", raw) if t]
+            if not all(t.isdigit() and 1 <= int(t) <= 4 for t in picks):
+                say("  Pick numbers from 1 to 4, or Enter.")
+                continue
+            keep = [KEEP_CHOICES[int(t) - 1] for t in dict.fromkeys(picks)]
+            inputs["keep"] = (["vibe only"] if "vibe only" in keep
+                              else keep or ["cast", "world"])
+            break
+    fields = [("purpose", "Purpose")]
+    if inputs.get("source") != "tags":
+        fields.append(("tags", "Tags"))
+    fields += [("focus", "Focus on"), ("avoid", "Avoid"),
+               ("twist", "Twist/change"), ("tone", "Custom prompt/tone")]
+    while True:
+        _heading(ui, say, "tuning (all optional)")
+        for number, (key, label) in enumerate(fields, 1):
+            current = inputs.get(key) or (
+                DEFAULT_PURPOSE if key == "purpose" else "(empty)")
+            say(ui.item(number, label, str(current)))
+        say("  Pick a number to edit it, or paste a quickfire block:")
+        say("  ##PURPOSE## .. ##TAGS## .. ##FOCUS## .. ##AVOID## .. "
+            "##TWIST## .. ##TONE## .. END")
+        say("  [Enter] Done, generate    [b] Back    [q] Quit")
+        say("")
+        raw = _ask(ask, "  Choice: ")
+        if ask is input and sys.stdin.isatty():
+            raw = _drain_paste(raw)
+        if "##" in raw:
+            _concept, quick = parse_quickfire(raw)
+            if quick:
+                inputs.update(quick)
+                say("  Quickfire picked up: %s"
+                    % ", ".join(sorted(quick)))
+                continue
+        low = raw.lower()
+        if low in ("q", "quit"):
+            raise _Quit()
+        if low in ("b", "back"):
+            return False
+        if not raw:
+            break
+        if not (raw.isdigit() and 1 <= int(raw) <= len(fields)):
+            say("  Pick a number from 1 to %d, or Enter when done."
+                % len(fields))
+            continue
+        key, label = fields[int(raw) - 1]
+        say("  Now: %s" % (inputs.get(key) or "(empty)"))
+        value = _text(
+            ask, say,
+            "  New %s (Enter keeps it, - clears it): " % label.lower())
+        if value is None:
+            continue
+        if value == "-":
+            inputs.pop(key, None)
+        elif value:
+            inputs[key] = value
+    inputs.setdefault("purpose", DEFAULT_PURPOSE)
+    return True
+
+
+# ---------------------------------------------------------- menu preview --
+
+def _edit_result(ui, ask, say, result):
+    labels = (("title", "Title"), ("prompt", "Main prompt"),
+              ("seed", "Seed"), ("notes", "Cast/world notes"),
+              ("tags", "Tags"), ("custom_prompt", "Custom prompt/notes"))
+    while True:
+        _heading(ui, say, "edit")
+        for number, (_key, label) in enumerate(labels, 1):
+            say(ui.item(number, label))
+        say("  [b] Back to preview    [q] Quit")
+        say("")
+        choice = _choice(ask, say, len(labels))
+        if choice is None:
+            return result
+        key, label = labels[choice - 1]
+        _wrap(ui, say, "Now: %s" % (result.get(key) or "(empty)"))
+        value = _text(ask, say, "  New %s (Enter keeps it): " % label.lower())
+        if value:
+            result[key] = value
+
+
+def _export_menu(ui, ask, say, result, inputs, summary):
+    while True:
+        _heading(ui, say, "export")
+        say(ui.item(1, "Plain text", "also printed copyable"))
+        say(ui.item(2, "Markdown"))
+        say(ui.item(3, "JSON"))
+        say(ui.item(4, "Clipboard", "wl-copy if present"))
+        say("  [b] Back    [q] Quit")
+        say("")
+        choice = _choice(ask, say, 4)
+        if choice is None:
+            return
+        if choice == 4:
+            text = render_text(result)
+            if copy_clipboard(text):
+                say("  Copied to the clipboard.")
+            else:
+                target = export_prompt(result, inputs, summary, "txt")
+                say("  No wl-copy here, so nothing failed: plain text "
+                    "saved to %s" % target)
+                say("  ----- copy from here -----")
+                for line in text.rstrip().splitlines():
+                    say(line)
+                say("  ----- to here -----")
+            continue
+        fmt = ("txt", "md", "json")[choice - 1]
+        target = export_prompt(result, inputs, summary, fmt)
+        say("  Exported to %s" % target)
+        if fmt == "txt":
+            say("  ----- copy from here -----")
+            for line in render_text(result).rstrip().splitlines():
+                say(line)
+            say("  ----- to here -----")
+
+
+def _generate_with_retry(ui, ask, say, inputs, material, variant=0):
+    """Generate, or keep every typed input on a retry/back screen."""
+    while True:
+        try:
+            _model, context = require_kobold()
+            return generate_prompt(inputs, material, context, say, variant)
+        except PromptError as exc:
+            _heading(ui, say, "not yet")
+            _wrap(ui, say, str(exc))
+            say("  Your inputs are kept.")
+            say("  [Enter] Retry    [b] Back    [q] Quit")
+            raw = _ask(ask, "  Choice: ").lower()
+            if raw in ("q", "quit"):
+                raise _Quit()
+            if raw in ("b", "back"):
+                return None
+
+
+def _preview(ui, ask, say, result, inputs, summary, material):
+    variant = 0
+    while True:
+        _heading(ui, say, "generated prompt")
+        for label, key in (("Title", "title"), ("Prompt", "prompt"),
+                           ("Seed", "seed"),
+                           ("Cast/world notes", "notes"),
+                           ("Tags", "tags"),
+                           ("Custom prompt/notes", "custom_prompt")):
+            if result.get(key):
+                _wrap(ui, say, "%s: %s" % (label, result[key]))
+        say("")
+        say(ui.item(1, "Reroll", "same inputs, cached summary"))
+        say(ui.item(2, "Edit"))
+        say(ui.item(3, "Save prompt"))
+        say(ui.item(4, "Export", "txt / Markdown / JSON / clipboard"))
+        say(ui.item(5, "Send to ai-bedtime",
+                    "optional handoff" if bedtime_bin()
+                    else "ai-bedtime not found"))
+        say("  [b] Back    [q] Quit")
+        say("")
+        choice = _choice(ask, say, 5)
+        if choice is None:
+            return None
+        if choice == 1:
+            variant += 1
+            fresh = _generate_with_retry(ui, ask, say, inputs, material,
+                                         variant)
+            if fresh is not None:
+                result = fresh
+        elif choice == 2:
+            result = _edit_result(ui, ask, say, result)
+        elif choice == 3:
+            say("  Saved to %s" % save_prompt(result, inputs, summary))
+        elif choice == 4:
+            _export_menu(ui, ask, say, result, inputs, summary)
+        else:
+            try:
+                send_to_bedtime(result)
+                return "bedtime"
+            except PromptError as exc:
+                _wrap(ui, say, str(exc))
+
+
+def _run_source(ui, ask, say, inputs, text):
+    if not _options(ui, ask, say, inputs):
+        return None
+    summary, material = "", text
+    while True:
+        try:
+            _model, context = require_kobold()
+            if inputs.get("source") == "story" or \
+                    len(text) > chunk_chars(context):
+                summary = summarize_story(text, context, say)
+                material = summary
+            break
+        except PromptError as exc:
+            _heading(ui, say, "not yet")
+            _wrap(ui, say, str(exc))
+            say("  Your inputs are kept.")
+            say("  [Enter] Retry    [b] Back    [q] Quit")
+            raw = _ask(ask, "  Choice: ").lower()
+            if raw in ("q", "quit"):
+                raise _Quit()
+            if raw in ("b", "back"):
+                return None
+    result = _generate_with_retry(ui, ask, say, inputs, material)
+    if result is None:
+        return None
+    return _preview(ui, ask, say, result, inputs, summary, material)
+
+
+def run_menu(ask=None, say=print, color=None):
+    if ask is None:
+        ask = input
+    ui = _UI((sys.stdout.isatty() and "NO_COLOR" not in os.environ
+              and os.environ.get("TERM", "") != "dumb")
+             if color is None and say is print else bool(color))
+    try:
+        while True:
+            _heading(ui, say, "prompt generator")
+            up, model, _ctx = kobold_status(timeout=0.35)
+            say("  Kobold " + (ui.up("up") if up else ui.fail("down"))
+                + (ui.dim(" (%s)" % ui.trunc(model, 40)) if model else "")
+                + ui.dim("   loaded model only, never switched"))
+            say("")
+            say(ui.item(1, "From a story",
+                        "file / paste / Bedtime story"))
+            say(ui.item(2, "From a concept"))
+            say(ui.item(3, "From tags only"))
+            say(ui.item(4, "Saved prompts"))
+            say(ui.item("q", "Quit"))
+            say("")
+            choice = _choice(ask, say, 4, allow_back=False)
+            outcome = None
+            if choice == 1:
+                got = _story_source(ui, ask, say)
+                if got is not None:
+                    text, label = got
+                    outcome = _run_source(
+                        ui, ask, say,
+                        {"source": "story", "source_label": label}, text)
+            elif choice == 2:
+                _heading(ui, say, "from a concept")
+                say("  One rough line is plenty, or quickfire: concept "
+                    "##PURPOSE## .. ##TAGS## .. ##FOCUS## .. END")
+                say("  [b] Back    [q] Quit")
+                concept = _text(ask, say, "  Concept: ", required=True)
+                if concept is not None:
+                    concept, quick = parse_quickfire(concept)
+                    inputs = {"source": "concept"}
+                    inputs.update(quick)
+                    if not concept:
+                        concept = "\n".join(
+                            str(quick[k]) for k in
+                            ("title", "story", "cast", "setting",
+                             "beats") if quick.get(k))
+                    if quick:
+                        say("  Quickfire picked up: %s"
+                            % ", ".join(sorted(quick)))
+                    outcome = _run_source(ui, ask, say, inputs, concept)
+            elif choice == 3:
+                _heading(ui, say, "from tags only")
+                say("  [b] Back    [q] Quit")
+                tags = _text(ask, say, "  Tags: ", required=True)
+                if tags is not None:
+                    outcome = _run_source(
+                        ui, ask, say,
+                        {"source": "tags", "source_tags": tags},
+                        "Tags: " + tags)
+            else:
+                rows = saved_prompts()
+                if not rows:
+                    say("  No saved prompts yet in %s." % PROMPTS_DIR)
+                    continue
+                picked = _pick_paged(
+                    ui, ask, say, "saved prompts",
+                    [str(d["result"].get("title") or p.name)
+                     for p, d in rows])
+                if picked is not None:
+                    result, inputs, summary = load_prompt_file(rows[picked][0])
+                    material = summary or result.get("seed") or \
+                        result.get("prompt") or ""
+                    outcome = _preview(ui, ask, say, result, inputs,
+                                       summary, material)
+            if outcome == "bedtime":
+                return 0
+    except _Quit:
+        say("  Nothing started. Bye.")
+        return 0
+
+
+# ------------------------------------------------------------------ CLI --
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="ai-prompt",
+        description="Standalone local prompt generator using the model "
+                    "KoboldCpp already has loaded. No arguments in a "
+                    "terminal opens the menu.")
+    parser.add_argument("--menu", action="store_true",
+                        help="terminal menu; use it by itself")
+    parser.add_argument("--story", metavar="FILE",
+                        help="generate from a text file")
+    parser.add_argument("--concept", metavar="TEXT")
+    parser.add_argument("--tags-only", metavar="TEXT", dest="tags_only")
+    parser.add_argument("--load", metavar="FILE",
+                        help="a saved prompt JSON from ~/ai/prompts")
+    parser.add_argument("--purpose", metavar="TEXT",
+                        help="e.g. 'bedtime story', 'image prompt' "
+                             "(default: general story prompt)")
+    parser.add_argument("--tags", metavar="TEXT")
+    parser.add_argument("--focus", metavar="TEXT")
+    parser.add_argument("--avoid", metavar="TEXT")
+    parser.add_argument("--twist", metavar="TEXT")
+    parser.add_argument("--tone", "--custom-prompt", metavar="TEXT",
+                        dest="tone")
+    parser.add_argument("--fidelity", choices=FIDELITIES, default="loose")
+    parser.add_argument("--keep", metavar="LIST",
+                        help="comma list: cast,world,plot or 'vibe only' "
+                             "(default cast,world)")
+    parser.add_argument("--format", choices=("txt", "md", "json"),
+                        default="txt", help="what to print")
+    parser.add_argument("--save", action="store_true",
+                        help="also save under ~/ai/prompts")
+    parser.add_argument("--export", choices=("txt", "md", "json"),
+                        help="also export to ~/ai/prompts/exports")
+    parser.add_argument("--bedtime", action="store_true",
+                        help="hand the result to ai-bedtime if present")
+    parser.add_argument("--check", action="store_true",
+                        help="report Kobold/paths; change nothing")
+    return parser.parse_args(argv)
+
+
+def check():
+    up, model, context = kobold_status()
+    print("KoboldCpp: %s%s%s" % (
+        "up" if up else "down",
+        " (%s)" % model if model else "",
+        ", context %d" % context if context else ""))
+    print("Saved prompts: %s (%d)" % (PROMPTS_DIR, len(saved_prompts())))
+    print("Exports: %s" % (PROMPTS_DIR / "exports"))
+    print("ai-bedtime: %s" % (bedtime_bin() or "not found (optional)"))
+    print("Clipboard: %s" % ("wl-copy" if shutil.which("wl-copy")
+                              else "no wl-copy; plain text still prints"))
+    return 0
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv == ["--menu"] or (not argv and sys.stdin.isatty()):
+        return run_menu()
+    args = parse_args(argv)
+    if args.menu:
+        raise PromptError("--menu must be used by itself.")
+    if args.check:
+        return check()
+    sources = [bool(args.story), bool(args.concept),
+               bool(args.tags_only), bool(args.load)]
+    if sum(sources) != 1:
+        raise PromptError("pick one source: --story FILE, --concept TEXT, "
+                          "--tags-only TEXT, or --load FILE "
+                          "(or run with no arguments for the menu).")
+    if args.load:
+        result, inputs, summary = load_prompt_file(args.load)
+    else:
+        keep = [k.strip().lower() for k in
+                str(args.keep or "cast,world").split(",") if k.strip()]
+        keep = [k for k in keep if k in KEEP_CHOICES] or ["cast", "world"]
+        inputs = {"purpose": args.purpose or DEFAULT_PURPOSE,
+                  "fidelity": args.fidelity,
+                  "keep": ["vibe only"] if "vibe only" in keep else keep}
+        for key in ("tags", "focus", "avoid", "twist", "tone"):
+            if getattr(args, key):
+                inputs[key] = getattr(args, key)
+        if args.story:
+            path = Path(args.story).expanduser()
+            try:
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError as exc:
+                raise PromptError("could not read story file: %s" % exc)
+            inputs.update(source="story", source_label=path.name)
+        elif args.concept:
+            inputs["source"], text = "concept", args.concept
+        else:
+            inputs.update(source="tags", source_tags=args.tags_only)
+            text = "Tags: " + args.tags_only
+        _model, context = require_kobold()
+        summary, material = "", text
+        if inputs["source"] == "story" or len(text) > chunk_chars(context):
+            summary = summarize_story(text, context, print)
+            material = summary
+        result = generate_prompt(inputs, material, context, print)
+    if args.save:
+        print("Saved to %s" % save_prompt(result, inputs, summary),
+              file=sys.stderr)
+    if args.export:
+        print("Exported to %s"
+              % export_prompt(result, inputs, summary, args.export),
+              file=sys.stderr)
+    if args.bedtime:
+        send_to_bedtime(result)
+        return 0
+    if args.format == "json":
+        print(json.dumps(prompt_document(result, inputs, summary),
+                         indent=2, ensure_ascii=False))
+    elif args.format == "md":
+        print(render_markdown(result), end="")
+    else:
+        print(render_text(result), end="")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except PromptError as exc:
+        print("ai-prompt: %s" % exc, file=sys.stderr)
+        sys.exit(2)
+    except KeyboardInterrupt:
+        print("\nStopped.", file=sys.stderr)
+        sys.exit(130)

@@ -1,0 +1,1524 @@
+# ---------- system layer: downloads / phone remote / black box / restore ----------
+# Features 8-11 for the MiTSUMi deck. This layer is inserted into ai-menu and
+# deliberately relies on the core imports, paths and helpers already there.
+#
+# Rules held throughout: read actual state first; Enter is always no; argv
+# lists only (never a shell); private atomic state; no silent delete, kill,
+# switch or overwrite; verify after changing anything; secrets are never
+# asked for, stored, logged or echoed. Model prune stays parked. Kokoro /
+# voice downloads and Whisper .bin traps are refused at the queue door.
+#
+# Honest limits, on purpose:
+#   * A download "resume" restarts the hf CLI; hf decides what partial data
+#     it can reuse. There is no pause claim.
+#   * The phone remote is LAN-only plain HTTP with a per-run token. It can
+#     show status, flip keep-awake, and use the non-interactive service
+#     routes only (Kokoro start/stop; stop/unload for the rest). Launchers
+#     that need a terminal, mode plans/confirms and Bedtime stay on the
+#     desktop deck rather than being bypassed from a web page.
+#   * Restore never deletes a file just because an archive lacks it.
+
+_SYS_DL_PROCS = {}
+_SYS_DL_LOG_LIMIT = 512 * 1024
+_SYS_RESTORE_FILE_LIMIT = 64 * 1024 * 1024
+_SYS_RESTORE_TOTAL_LIMIT = 2 * 1024 * 1024 * 1024
+_SYS_RESTORE_EXCLUDED_DIRS = {
+    ".ssh", ".gnupg", ".cache", "cache", "caches", "__pycache__",
+    ".trash", "trash", "exports", "export", "models", "model-cache",
+    ".git", "node_modules", "download-logs", "restore-points",
+}
+_SYS_RESTORE_EXCLUDED_SUFFIXES = (
+    ".gguf", ".safetensors", ".pth", ".pt", ".onnx", ".bin", ".pid",
+    ".sock", ".pyc", ".tmp",
+)
+
+
+def _sys_within(path, root):
+    p, r = os.path.realpath(path), os.path.realpath(root)
+    return p == r or p.startswith(r + os.sep)
+
+
+def _sys_expand_home(path):
+    """Expand only ~/ against the deck HOME global (testable, no ~user)."""
+    path = str(path)
+    if path == "~":
+        return HOME
+    if path.startswith("~/"):
+        return os.path.join(HOME, path[2:])
+    return path
+
+
+def _sys_sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _sys_sha256_stream(f):
+    h = hashlib.sha256()
+    for chunk in iter(lambda: f.read(1024 * 1024), b""):
+        h.update(chunk)
+    return h.hexdigest()
+
+
+def _sys_bytes(n):
+    n = int(n or 0)
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if n < 1024 or unit == "GiB":
+            return "%d %s" % (n, unit) if unit == "B" else "%.1f %s" % (n, unit)
+        n /= 1024.0
+    return "%s B" % n
+
+
+def _sys_pick(rows, what):
+    """Numbered pick from already-printed actual state. None = back."""
+    if not rows:
+        print("Nothing there.")
+        return None
+    c = ask("%s number (b back): " % what).lower()
+    if c in ("", "0", "b", "q"):
+        return None
+    if c.isdigit() and 1 <= int(c) <= len(rows):
+        return rows[int(c) - 1]
+    print("?")
+    return None
+
+
+# ================= 8. Hugging Face download queue =================
+def validate_download(repo, filename, dest=None):
+    """Validate one HF file download without touching network or disk.
+
+    Returns {"ok": True, "repo", "filename", "dest", "path"} or
+    {"ok": False, "error": plain reason}. No token is accepted here at all:
+    if hf is already signed in on this machine that is hf's business, and
+    this deck never reads or echoes it.
+    """
+    repo = str(repo or "").strip()
+    filename = str(filename or "").strip()
+
+    def bad(reason):
+        return {"ok": False, "error": reason}
+
+    if any(ord(c) < 32 or ord(c) == 127 for c in repo + filename):
+        return bad("control characters are not allowed")
+    if not repo or len(repo) > 200 or "://" in repo or "@" in repo:
+        return bad("repo must look like owner/name (no URL, no revision)")
+    parts = repo.split("/")
+    if len(parts) > 2 or any(
+            not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", p)
+            or ".." in p or p.endswith((".", "-")) for p in parts):
+        return bad("repo must look like owner/name")
+    if (not filename or len(filename) > 500 or "\\" in filename
+            or filename.startswith(("/", "-", "~")) or filename.endswith("/")):
+        return bad("filename must be a relative HF path")
+    fparts = filename.split("/")
+    if any(p in ("", ".", "..") for p in fparts):
+        return bad("filename has an empty, dot or traversal component")
+    if fparts[0].startswith("-"):
+        return bad("filename may not start with an option-like dash")
+
+    low = (repo + "/" + filename).lower()
+    if "kokoro" in low or re.search(r"(?<![a-z])voices?(?![a-z])", low):
+        return bad("Kokoro/voice downloads are refused here - Kokoro is never imported")
+    if filename.lower().endswith(".bin") and ("whisper" in low or "ggml" in low):
+        return bad("Whisper/ggml .bin downloads are refused here - that .bin is never converted")
+    base = fparts[-1].lower()
+    if (base in (".env", "credentials", "credentials.json", "id_rsa", "id_ed25519")
+            or base.endswith((".pem", ".key"))
+            or re.search(r"(?<![a-z])(secret|password|passwd)(?![a-z])", base)):
+        return bad("secret-looking filename refused")
+    # tokenizer.json and friends are ordinary model files, not secrets.
+
+    if dest is None or str(dest).strip() == "":
+        dest = os.environ.get("AI_DOWNLOAD_DIR") or os.path.join(HOME, "ai", "downloads")
+    dest = _sys_expand_home(str(dest).strip())
+    if any(ord(c) < 32 or ord(c) == 127 for c in dest):
+        return bad("destination has control characters")
+    if not os.path.isabs(dest):
+        dest = os.path.join(HOME, dest)
+    dest = os.path.realpath(dest)
+    home = os.path.realpath(HOME)
+    if dest == home or not _sys_within(dest, home):
+        return bad("destination must be a folder inside your home folder")
+    for guarded in (".ssh", ".gnupg", ".config", ".cache",
+                    os.path.join(".local", "bin")):
+        if _sys_within(dest, os.path.join(home, guarded)):
+            return bad("destination may not be inside %s" % guarded)
+    if os.path.exists(dest) and not os.path.isdir(dest):
+        return bad("destination exists and is not a folder")
+    path = os.path.realpath(os.path.join(dest, *fparts))
+    if not _sys_within(path, dest) or path == dest:
+        return bad("filename escapes the destination")
+    return {"ok": True, "repo": repo, "filename": filename,
+            "dest": dest, "path": path}
+
+
+def _sys_dl_load():
+    """(items, error). A corrupt queue is reported and never overwritten."""
+    if not os.path.exists(DOWNLOADS_FILE):
+        return [], None
+    try:
+        with open(DOWNLOADS_FILE) as f:
+            data = json.load(f)
+    except Exception:
+        return [], "downloads state is corrupt/unreadable; left untouched: %s" % DOWNLOADS_FILE
+    items = data.get("items") if isinstance(data, dict) else data
+    if not isinstance(items, list):
+        return [], "downloads state has the wrong shape; left untouched: %s" % DOWNLOADS_FILE
+    seen = set()
+    for item in items:
+        if (not isinstance(item, dict)
+                or not all(isinstance(item.get(k), str) and item.get(k)
+                           for k in ("id", "repo", "filename", "dest"))
+                or item["id"] in seen):
+            return [], "downloads state has a bad/duplicate row; left untouched: %s" % DOWNLOADS_FILE
+        seen.add(item["id"])
+        item.setdefault("status", "queued")
+    return items, None
+
+
+def _sys_dl_save(items):
+    return atomic_json(DOWNLOADS_FILE, {"items": items})
+
+
+def _sys_dl_cmdline(pid):
+    try:
+        raw = open("/proc/%d/cmdline" % int(pid), "rb").read()
+    except (OSError, ValueError, TypeError):
+        return None
+    return [x.decode("utf-8", "replace") for x in raw.split(b"\0") if x]
+
+
+def _sys_dl_pid_matches(item):
+    pid = item.get("pid")
+    if not isinstance(pid, int) or pid <= 1:
+        return False
+    proc = _SYS_DL_PROCS.get(item.get("id"))
+    if proc is not None and proc.pid == pid:
+        return True
+    cmd = _sys_dl_cmdline(pid)
+    if not cmd:
+        return False
+    return ("download" in cmd and item.get("repo") in cmd
+            and item.get("filename") in cmd)
+
+
+def _sys_dl_verify(item, note=""):
+    v = validate_download(item.get("repo"), item.get("filename"), item.get("dest"))
+    if not v["ok"]:
+        item.update(status="failed", pid=None, detail=v["error"])
+        return False, v["error"]
+    path = v["path"]
+    if os.path.islink(path) or not os.path.isfile(path):
+        return False, "file is not there: %s" % path
+    size = os.path.getsize(path)
+    if size <= 0:
+        return False, "file is empty: %s" % path
+    digest = _sys_sha256_file(path)
+    item.update(status="complete", pid=None, size=size, sha256=digest,
+                completed=_now(),
+                detail=(note + "; " if note else "")
+                + "verified exists, %s, sha256 %s" % (_sys_bytes(size), digest[:16] + "..."))
+    return True, item["detail"]
+
+
+def _sys_dl_reconcile(items):
+    """Bring running rows back to actual state. Called before any display."""
+    for item in items:
+        if item.get("status") != "running":
+            continue
+        proc = _SYS_DL_PROCS.get(item.get("id"))
+        rc = proc.poll() if proc is not None and proc.pid == item.get("pid") else None
+        pid = item.get("pid")
+        if proc is not None and proc.pid == pid and rc is None:
+            continue
+        if rc is not None:
+            _SYS_DL_PROCS.pop(item.get("id"), None)
+            if rc == 0:
+                ok, msg = _sys_dl_verify(item, "hf exited 0")
+                if not ok:
+                    item.update(status="failed", pid=None,
+                                detail="hf exited 0 but " + msg)
+            else:
+                item.update(status="failed", pid=None,
+                            detail="hf exited %d; log tail is in Verify / log" % rc)
+            continue
+        if isinstance(pid, int) and pid > 1 and _alive(pid):
+            if _sys_dl_pid_matches(item):
+                continue
+            cmd = _sys_dl_cmdline(pid)
+            if cmd is None:
+                continue    # alive but unreadable: do not guess, do not kill
+            item.update(status="interrupted", pid=None,
+                        detail="saved pid now belongs to something else; not touched")
+            continue
+        # Menu was restarted and the detached hf is gone. The exit code was
+        # not seen, so say exactly that; a final non-empty file is verified
+        # by size and sha256, anything else is interrupted, not success.
+        ok, _msg = _sys_dl_verify(item, "exit code not seen (menu restarted)")
+        if not ok:
+            item.update(status="interrupted", pid=None,
+                        detail="hf is gone and no finished file is there; resume restarts hf")
+    return items
+
+
+def download_queue():
+    """Reconciled queue rows (copies). Corrupt state reads as empty here;
+    the menu and every writer surface the corrupt-state error instead of
+    overwriting it."""
+    items, error = _sys_dl_load()
+    if error:
+        return []
+    before = json.dumps(items, sort_keys=True)
+    _sys_dl_reconcile(items)
+    if json.dumps(items, sort_keys=True) != before:
+        _sys_dl_save(items)
+    return [dict(x) for x in items]
+
+
+def _sys_dl_add(repo, filename, dest=None):
+    items, error = _sys_dl_load()
+    if error:
+        return None, error
+    _sys_dl_reconcile(items)
+    v = validate_download(repo, filename, dest)
+    if not v["ok"]:
+        return None, v["error"]
+    for item in items:
+        if (item["repo"], item["filename"], os.path.realpath(item["dest"])) == \
+                (v["repo"], v["filename"], v["dest"]):
+            return None, "already in the queue (%s)" % item.get("status", "queued")
+    item = {"id": uuid.uuid4().hex[:12], "repo": v["repo"],
+            "filename": v["filename"], "dest": v["dest"],
+            "status": "queued", "pid": None, "attempts": 0,
+            "added": _now(), "detail": "queued; nothing downloaded yet"}
+    items.append(item)
+    if not _sys_dl_save(items):
+        return None, "could not save the private queue state"
+    log_event("download", "Queued HF download %s/%s" % (v["repo"], v["filename"]),
+              {"id": item["id"], "repo": v["repo"], "filename": v["filename"]})
+    return dict(item), "queued"
+
+
+def _sys_dl_log_path(item_id):
+    safe = re.sub(r"[^A-Za-z0-9_-]", "", str(item_id))[:40] or "unknown"
+    return os.path.join(CONFIG_DIR, "download-logs", safe + ".log")
+
+
+def _sys_dl_log_tail(item_id, limit=8192):
+    path = _sys_dl_log_path(item_id)
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - limit))
+            text = f.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+    return redact(text)
+
+
+def start_download(item_id):
+    """Start/resume one queued row in the background. Caller owns confirm.
+
+    Exact argv: hf download REPO FILE --local-dir DEST. Detached with its
+    own session so closing the menu does not kill it; pid is saved in the
+    private queue. Resume is this same restart - never a pause claim.
+    Returns (ok, plain detail).
+    """
+    items, error = _sys_dl_load()
+    if error:
+        return False, error
+    _sys_dl_reconcile(items)
+    item = next((x for x in items if x["id"] == item_id), None)
+    if item is None:
+        return False, "no such queue row"
+    if item.get("status") == "running":
+        _sys_dl_save(items)
+        return False, "already running (pid %s); not starting a second" % item.get("pid")
+    v = validate_download(item["repo"], item["filename"], item["dest"])
+    if not v["ok"]:
+        item.update(status="failed", pid=None, detail=v["error"])
+        _sys_dl_save(items)
+        return False, v["error"]
+    if item.get("status") == "complete" and os.path.isfile(v["path"]) \
+            and not os.path.islink(v["path"]) and os.path.getsize(v["path"]) > 0:
+        return False, "already complete and the file is still there"
+    if not _tool_available(HF_BIN):
+        item.update(detail="hf CLI not found; row kept queued")
+        if item.get("status") == "complete":
+            item["status"] = "queued"
+        _sys_dl_save(items)
+        return False, "hf CLI not found (%s); nothing downloaded" % HF_BIN
+    try:
+        os.makedirs(v["dest"], exist_ok=True)
+        log_path = _sys_dl_log_path(item["id"])
+        os.makedirs(os.path.dirname(log_path), exist_ok=True)
+        try:
+            os.chmod(os.path.dirname(log_path), 0o700)
+        except OSError:
+            pass
+        if os.path.isfile(log_path) and os.path.getsize(log_path) > _SYS_DL_LOG_LIMIT:
+            with open(log_path, "rb") as f:
+                f.seek(-128 * 1024, os.SEEK_END)
+                tail = f.read()
+            with open(log_path, "wb") as f:
+                f.write(b"[older download log trimmed]\n" + tail)
+        log = open(log_path, "ab")
+        try:
+            os.chmod(log_path, 0o600)
+            log.write(("\n[%s] hf download %s %s --local-dir %s\n"
+                       % (_now(), v["repo"], v["filename"], v["dest"])).encode())
+            log.flush()
+            proc = subprocess.Popen(
+                [HF_BIN, "download", v["repo"], v["filename"],
+                 "--local-dir", v["dest"]],
+                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                start_new_session=True, close_fds=True)
+        finally:
+            log.close()
+    except OSError as e:
+        item.update(status="failed", pid=None, detail="could not start hf: %s" % e)
+        _sys_dl_save(items)
+        return False, item["detail"]
+    _SYS_DL_PROCS[item["id"]] = proc
+    item.update(repo=v["repo"], filename=v["filename"], dest=v["dest"],
+                status="running", pid=proc.pid, started=_now(),
+                attempts=int(item.get("attempts") or 0) + 1,
+                detail="hf running in the background; closing the menu leaves it alone")
+    item.pop("sha256", None)
+    item.pop("size", None)
+    if not _sys_dl_save(items):
+        # The process is real even if state saving failed; say so plainly.
+        return False, "hf started (pid %d) but queue state could not be saved" % proc.pid
+    log_event("download", "Started HF download %s/%s" % (v["repo"], v["filename"]),
+              {"id": item["id"], "repo": v["repo"], "filename": v["filename"],
+               "attempt": item["attempts"]})
+    time.sleep(0.05)
+    _sys_dl_reconcile(items)
+    _sys_dl_save(items)
+    if item.get("status") == "failed":
+        return False, item.get("detail", "hf failed at once")
+    return True, "%s: %s" % (item.get("status"), item.get("detail", ""))
+
+
+def _sys_dl_stop(item_id):
+    """Stop one row. Caller owns confirm; pid identity is verified first."""
+    items, error = _sys_dl_load()
+    if error:
+        return False, error
+    _sys_dl_reconcile(items)
+    item = next((x for x in items if x["id"] == item_id), None)
+    if item is None:
+        return False, "no such queue row"
+    if item.get("status") != "running":
+        _sys_dl_save(items)
+        return False, "not running (%s)" % item.get("status")
+    pid = item.get("pid")
+    if not _sys_dl_pid_matches(item):
+        _sys_dl_save(items)
+        return False, "saved pid could not be verified as this hf download; nothing killed"
+    try:
+        os.killpg(os.getpgid(pid), signal.SIGTERM)
+    except OSError:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    proc = _SYS_DL_PROCS.get(item["id"])
+    deadline = time.time() + max(0.2, KILL_WAIT)
+    while time.time() < deadline:
+        if proc is not None and proc.poll() is not None:
+            break
+        if proc is None and not _alive(pid):
+            break
+        time.sleep(0.05)
+    still = (proc.poll() is None) if proc is not None else _alive(pid)
+    if still:
+        _sys_dl_save(items)
+        return False, "hf ignored SIGTERM and is still running; no SIGKILL was sent"
+    _SYS_DL_PROCS.pop(item["id"], None)
+    item.update(status="stopped", pid=None,
+                detail="stopped by you; resume restarts hf (hf reuses what partial data it can)")
+    _sys_dl_save(items)
+    log_event("download", "Stopped HF download %s/%s" % (item["repo"], item["filename"]),
+              {"id": item["id"]})
+    return True, item["detail"]
+
+
+def _sys_dl_remove(item_id):
+    items, error = _sys_dl_load()
+    if error:
+        return False, error
+    _sys_dl_reconcile(items)
+    item = next((x for x in items if x["id"] == item_id), None)
+    if item is None:
+        return False, "no such queue row"
+    if item.get("status") == "running":
+        _sys_dl_save(items)
+        return False, "still running; stop it first"
+    items = [x for x in items if x["id"] != item_id]
+    if not _sys_dl_save(items):
+        return False, "could not save the queue"
+    return True, "queue row removed; downloaded file and log were kept"
+
+
+def _sys_dl_lines(items, error=None, limit=None, compact=False):
+    if error:
+        return [ST.fail(error)]
+    if not items:
+        return ["Queue is empty. hf CLI: %s" % ("found" if _tool_available(HF_BIN) else "NOT found")]
+    lines = ["hf CLI: %s    %d row(s)" % ("found" if _tool_available(HF_BIN) else "NOT found",
+                                          len(items))]
+    shown = items if limit is None else items[:limit]
+    for i, item in enumerate(shown):
+        lines.append(" %d. [%s] %s/%s" % (
+            i + 1, item.get("status", "?"), item["repo"], item["filename"]))
+        if compact:
+            continue    # fitted menu intro must never crowd out the actions
+        lines.append(ST.dim("     -> %s%s" % (
+            item["dest"], "  pid %s" % item["pid"] if item.get("pid") else "")))
+        if item.get("detail"):
+            lines.append(ST.dim("     " + str(item["detail"])[:150]))
+    if len(items) > len(shown):
+        lines.append(ST.dim("     ...and %d more (actions list them all)"
+                            % (len(items) - len(shown))))
+    return lines
+
+
+def _sys_dl_choose():
+    items, error = _sys_dl_load()
+    if error:
+        print(ST.fail(error))
+        return None
+    _sys_dl_reconcile(items)
+    _sys_dl_save(items)
+    for line in _sys_dl_lines(items):
+        print(line)
+    return _sys_pick(items, "Download")
+
+
+def downloads_menu():
+    def intro():
+        items, error = _sys_dl_load()
+        if not error:
+            _sys_dl_reconcile(items)
+            _sys_dl_save(items)
+        return _sys_dl_lines(items, error, limit=6, compact=True) + [
+            ST.dim("No HF token is asked for or stored. Resume restarts hf.")]
+
+    def add():
+        _items, error = _sys_dl_load()
+        if error:
+            print(ST.fail(error)); return
+        repo = ask("HF repo (owner/name, blank cancels): ")
+        if not repo:
+            return
+        filename = ask("File in repo (for example model-Q4_K_M.gguf): ")
+        if not filename:
+            return
+        default = os.environ.get("AI_DOWNLOAD_DIR") or os.path.join(HOME, "ai", "downloads")
+        dest = ask("Destination folder [blank = %s]: " % default) or None
+        v = validate_download(repo, filename, dest)
+        if not v["ok"]:
+            print(ST.fail("Refused: " + v["error"])); return
+        print("Would queue: hf download %s %s --local-dir %s"
+              % (v["repo"], v["filename"], v["dest"]))
+        print(ST.dim("Queueing downloads nothing. Start is a separate confirm."))
+        if not confirm("Queue it?"):
+            print("Left as-is."); return
+        item, msg = _sys_dl_add(v["repo"], v["filename"], v["dest"])
+        print(msg if item is None else "Queued %s/%s." % (item["repo"], item["filename"]))
+
+    def start():
+        item = _sys_dl_choose()
+        if not item:
+            return
+        verb = "Resume (restart hf)" if item.get("status") in (
+            "stopped", "failed", "interrupted") else "Start"
+        print("%s: hf download %s %s --local-dir %s"
+              % (verb, item["repo"], item["filename"], item["dest"]))
+        if not confirm("%s it in the background?" % verb):
+            print("Left as-is."); return
+        _ok, msg = start_download(item["id"])
+        print(msg)
+
+    def stop():
+        item = _sys_dl_choose()
+        if not item:
+            return
+        if item.get("status") != "running":
+            print("Not running (%s)." % item.get("status")); return
+        if not confirm("Stop hf for %s/%s?" % (item["repo"], item["filename"])):
+            print("Left running."); return
+        _ok, msg = _sys_dl_stop(item["id"])
+        print(msg)
+
+    def verify():
+        item = _sys_dl_choose()
+        if not item:
+            return
+        items, error = _sys_dl_load()
+        if error:
+            print(ST.fail(error)); return
+        row = next(x for x in items if x["id"] == item["id"])
+        if row.get("status") == "running":
+            print("Still running; not hashing a moving file.")
+        else:
+            ok, msg = _sys_dl_verify(row)
+            if ok:
+                _sys_dl_save(items)
+            print(msg)
+            if row.get("sha256"):
+                print("sha256: " + row["sha256"])
+        tail = _sys_dl_log_tail(item["id"])
+        print(ST.dim("--- log tail (bounded, redacted) ---"))
+        print("\n".join(tail.splitlines()[-20:]) or "(no log yet)")
+
+    def remove():
+        item = _sys_dl_choose()
+        if not item:
+            return
+        if not confirm("Remove the queue row only? File and log stay."):
+            print("Kept."); return
+        _ok, msg = _sys_dl_remove(item["id"])
+        print(msg)
+
+    def import_it():
+        item = _sys_dl_choose()
+        if not item:
+            return
+        if item.get("status") != "complete":
+            print("Only a verified complete download can be offered to ai-import.")
+            return
+        if not item["filename"].lower().endswith(".gguf"):
+            print("ai-import is for loose GGUFs; this file is not one.")
+            return
+        print(ST.warn("ai-import scans and moves loose GGUFs by its own rules; "
+                      "it is not limited to this one file."))
+        if not confirm("Run ai-import now?"):
+            print("Left as-is."); return
+        rc = run(["ai-import"])
+        print("ai-import exit %d." % rc)
+        log_event("download", "Ran ai-import after a completed download",
+                  {"id": item["id"], "exit": rc})
+
+    submenu("HF downloads", [
+        ("Add to queue", "repo + file, validated", add),
+        ("Start / resume", "background hf, survives menu", start),
+        ("Stop", "verified pid, SIGTERM only", stop),
+        ("Verify / log", "size + sha256, bounded log", verify),
+        ("Remove row", "never deletes the file", remove),
+        ("Offer to ai-import", "complete GGUFs, confirm", import_it),
+    ], intro=intro)
+
+
+# ================= 9. Phone remote (opt-in, LAN, per-run token) =================
+def _sys_ip_rank(ip):
+    import ipaddress
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return 9
+    if addr.version != 4 or addr.is_loopback or addr.is_unspecified:
+        return 8
+    if addr.is_private:
+        return 0
+    if addr.is_link_local:
+        return 2
+    return 5
+
+
+def _sys_lan_ip():
+    candidates = []
+    try:
+        # UDP connect only asks the kernel which local address would route;
+        # no packet is sent by connect itself.
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(("8.8.8.8", 80))
+            candidates.append(s.getsockname()[0])
+        finally:
+            s.close()
+    except OSError:
+        pass
+    try:
+        for row in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            candidates.append(row[4][0])
+    except OSError:
+        pass
+    usable = [x for x in candidates if _sys_ip_rank(x) < 8]
+    return sorted(usable, key=_sys_ip_rank)[0] if usable else "127.0.0.1"
+
+
+def _sys_remote_status():
+    st = probe_all()
+    kobold = st.get("kobold", (False, None))
+    services = {"kobold": bool(kobold[0])}
+    for key in ("tavern", "kokoro", "innkeeper", "ollama"):
+        services[key] = bool(st.get(key))
+    deck = load_deck_state()
+    mode = next((deck[k] for k in ("current_mode", "mode", "last_mode")
+                 if isinstance(deck.get(k), str) and deck[k]), None)
+    counts = {}
+    for item in download_queue():
+        counts[item.get("status", "queued")] = counts.get(item.get("status", "queued"), 0) + 1
+    vram = st.get("vram")
+    return {
+        "name": "MiTSUMi",
+        "services": services,
+        "running_model": kobold[1] if len(kobold) > 1 else None,
+        "vram_mib": ({"used": vram[0], "total": vram[1], "free": vram[2]}
+                     if vram else None),
+        "keep_awake": bool(_inhibit_pid()),
+        "mode": mode,
+        "downloads": counts,
+    }
+
+
+def _sys_remote_page(token, status, message=""):
+    esc = html.escape
+    labels = {k: l for k, l, _p in SVC_LABELS}
+    rows = []
+    for key, label, _port in SVC_LABELS:
+        up = status["services"].get(key)
+        rows.append("<section><h2>%s: %s</h2>" % (esc(label), "up" if up else "down"))
+        ops = []
+        if key == "kokoro":
+            ops = [("stop", "Stop Kokoro") if up else ("start", "Start Kokoro")]
+        elif key == "ollama" and up:
+            ops = [("stop", "Unload Ollama models")]
+        elif up:
+            ops = [("stop", "Stop " + label)]
+        for op, text in ops:
+            rows.append(
+                "<form method='post' action='/action'>"
+                "<input type='hidden' name='token' value='%s'>"
+                "<input type='hidden' name='action' value='service'>"
+                "<input type='hidden' name='service' value='%s'>"
+                "<input type='hidden' name='op' value='%s'>"
+                "<label><input type='checkbox' name='confirm' value='yes' required> "
+                "I confirm</label> <button>%s</button></form>"
+                % (esc(token, quote=True), esc(key, quote=True),
+                   esc(op, quote=True), esc(text)))
+        if not up and key != "kokoro":
+            rows.append("<p>Start stays on the desktop deck: its launcher "
+                        "needs a terminal.</p>")
+        if key == "tavern" and up:
+            rows.append("<p>Desktop stop pattern is broad: any node server.js.</p>")
+        rows.append("</section>")
+    awake = status["keep_awake"]
+    vram = status["vram_mib"]
+    body = """<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MiTSUMi phone remote</title><style>
+body{font-family:system-ui,sans-serif;margin:1rem auto;max-width:42rem;padding:0 1rem;
+background:#111;color:#eee}section{border:1px solid #555;border-radius:.7rem;
+padding:.7rem 1rem;margin:.7rem 0}button{font-size:1rem;padding:.55rem .9rem}
+.warn{color:#fc6}.msg{color:#8f8}code{word-break:break-all}</style></head><body>
+<h1>MiTSUMi</h1>
+<p class="warn">Plain HTTP on your LAN, per-run token. Do not port-forward this.</p>
+%s
+<section><h2>Status</h2><p>Running model: %s</p><p>VRAM: %s</p>
+<p>Mode: %s</p><p>Downloads: %s</p>
+<p>Modes are status-only here: their plan and confirms stay on the desktop.
+Bedtime also stays on the desktop deck (item 2), so no web tap can launch an
+interactive story blind.</p></section>
+%s
+<section><h2>Keep awake: %s</h2>
+<form method="post" action="/action">
+<input type="hidden" name="token" value="%s">
+<input type="hidden" name="action" value="keep-awake">
+<input type="hidden" name="op" value="%s">
+<label><input type="checkbox" name="confirm" value="yes" required> I confirm</label>
+<button>%s</button></form></section>
+</body></html>""" % (
+        ("<p class='msg'>%s</p>" % esc(message)) if message else "",
+        esc(str(status["running_model"] or "none / Kobold down")),
+        esc("%s / %s MiB used, %s free" % (vram["used"], vram["total"], vram["free"])
+            if vram else "n/a"),
+        esc(str(status["mode"] or "none recorded")),
+        esc(", ".join("%s %d" % x for x in sorted(status["downloads"].items())) or "queue empty"),
+        "\n".join(rows), "on" if awake else "off", esc(token, quote=True),
+        "off" if awake else "on", "Turn keep-awake off" if awake else "Turn keep-awake on")
+    return body
+
+
+def make_remote_server(token=None, host=None, port=0):
+    """Build (but do not serve) the phone remote. Token is per-run random
+    unless a test supplies one. The token is attached as .remote_token for
+    the menu screen only; it is never logged or written to the black box."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    token = token or secrets.token_urlsafe(24)
+    if not isinstance(token, str) or len(token) < 16:
+        raise ValueError("remote token must be at least 16 characters")
+    host = host or _sys_lan_ip()
+    port = int(port)
+    if not 0 <= port <= 65535:
+        raise ValueError("bad port")
+    action_lock = threading.Lock()
+
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "MiTSUMi"
+        sys_version = ""
+
+        def log_message(self, *_args):
+            pass    # URLs carry the token; request logs would leak it
+
+        def _send(self, code, body, content_type="text/html; charset=utf-8"):
+            raw = body.encode() if isinstance(body, str) else body
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'none'; style-src 'unsafe-inline'; "
+                "form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(raw)
+
+        def _authed(self, supplied):
+            values = [supplied, self.headers.get("X-MiTSUMi-Token", "")]
+            auth = self.headers.get("Authorization", "")
+            if auth.lower().startswith("bearer "):
+                values.append(auth[7:].strip())
+            return any(v and secrets.compare_digest(str(v), token) for v in values)
+
+        def do_GET(self):
+            parsed = urlparse(self.path)
+            query = parse_qs(parsed.query)
+            supplied = (query.get("t") or query.get("token") or [""])[0]
+            if parsed.path not in ("/", "/status"):
+                self._send(404, "not found\n", "text/plain; charset=utf-8"); return
+            if not self._authed(supplied):
+                self._send(401, "token required\n", "text/plain; charset=utf-8"); return
+            status = _sys_remote_status()
+            if parsed.path == "/status":
+                self._send(200, json.dumps(status, sort_keys=True),
+                           "application/json; charset=utf-8")
+            else:
+                self._send(200, _sys_remote_page(token, status))
+
+        def do_POST(self):
+            parsed = urlparse(self.path)
+            if parsed.path != "/action":
+                self._send(404, "not found\n", "text/plain; charset=utf-8"); return
+            ctype = self.headers.get("Content-Type", "").split(";")[0].strip().lower()
+            try:
+                length = int(self.headers.get("Content-Length", ""))
+            except ValueError:
+                length = -1
+            if ctype != "application/x-www-form-urlencoded" or not 0 <= length <= 4096:
+                self._send(400, "bad request\n", "text/plain; charset=utf-8"); return
+            form = {k: v[0] for k, v in parse_qs(
+                self.rfile.read(length).decode("utf-8", "replace")).items() if v}
+            if not self._authed(form.get("token", "")):
+                self._send(401, "token required\n", "text/plain; charset=utf-8"); return
+            if form.get("confirm") != "yes":
+                self._send(400, "explicit confirm=yes required\n",
+                           "text/plain; charset=utf-8"); return
+            try:
+                with action_lock:
+                    code, message = self._action(form)
+            except Exception:
+                # A local helper blowing up must not drop the connection or
+                # leak a traceback (which could carry the request token).
+                self._send(500, "action failed on the desktop; check the deck\n",
+                           "text/plain; charset=utf-8"); return
+            if code != 200:
+                self._send(code, message + "\n", "text/plain; charset=utf-8"); return
+            self._send(200, _sys_remote_page(token, _sys_remote_status(), message))
+
+        def _action(self, form):
+            action, op = form.get("action"), form.get("op")
+            if action == "keep-awake" and op in ("on", "off"):
+                prior = bool(_inhibit_pid())
+                want = op == "on"
+                ok, detail = set_keep_awake(want)
+                log_event("phone-remote", "Phone remote keep-awake %s" % op,
+                          {"ok": bool(ok), "detail": detail},
+                          undo=({"type": "keep-awake", "on": prior}
+                                if ok and prior != want else None))
+                return (200 if ok else 500), detail
+            if action == "service":
+                key = form.get("service")
+                allowed = (key == "kokoro" and op in ("start", "stop")) or \
+                    (key in ("kobold", "tavern", "innkeeper", "ollama") and op == "stop")
+                if not allowed:
+                    return 400, ("that service route is desktop-only or unknown; "
+                                 "nothing was run")
+                prior = bool(service_is_up(key))
+                ok, detail = service_change(key, op)
+                undo = None
+                if ok and key != "ollama" and prior != (op == "start"):
+                    undo = {"type": "service", "service": key, "up": prior}
+                log_event("phone-remote", "Phone remote %s %s" % (op, key),
+                          {"ok": bool(ok), "detail": detail}, undo=undo)
+                return (200 if ok else 500), detail
+            return 400, "unknown action; nothing was run"
+
+        def _method_not_allowed(self):
+            self._send(405, "method not allowed\n", "text/plain; charset=utf-8")
+        do_HEAD = _method_not_allowed
+        do_PUT = _method_not_allowed
+        do_DELETE = _method_not_allowed
+        do_PATCH = _method_not_allowed
+        do_OPTIONS = _method_not_allowed
+
+    class Server(ThreadingHTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+    server = Server((host, port), Handler)
+    server.remote_token = token
+    server.remote_host = host
+    return server
+
+
+def phone_remote_menu():
+    leave_alt()
+    host = _sys_lan_ip()
+    print(section_bar("PHONE REMOTE"))
+    print("LAN address read: %s    qrencode: %s" % (
+        host, "found" if _tool_available(QRENCODE) else "not found (link only)"))
+    if host == "127.0.0.1":
+        print(ST.warn("No LAN address was found, so this would be reachable "
+                      "only from this machine."))
+    print(ST.warn("Plain HTTP, not HTTPS. Anyone on the LAN who gets the "
+                  "per-run link can use it until you stop it here."))
+    print("No port-forwarding. Status, keep-awake and non-interactive "
+          "service stops/Kokoro only; modes, Bedtime and terminal launchers "
+          "stay on the desktop.")
+    if not confirm("Start the phone remote now?"):
+        print("Left off."); return
+    server = make_remote_server(host=host, port=0)
+    thread = threading.Thread(
+        target=lambda: server.serve_forever(poll_interval=0.1), daemon=True)
+    thread.start()
+    url = "http://%s:%d/?t=%s" % (
+        host, server.server_address[1], quote(server.remote_token, safe=""))
+    log_event("phone-remote", "Phone remote started on the LAN", {})
+    try:
+        if _tool_available(QRENCODE):
+            # URL goes on stdin, not argv, so the token is not in a process list.
+            r = capture([QRENCODE, "-t", "ANSIUTF8" if ST.on else "UTF8",
+                         "-m", "2", "-o", "-"], 5, inp=url)
+            if r is not None and r.returncode == 0 and r.stdout.strip():
+                print(r.stdout)
+            else:
+                print(ST.dim("qrencode did not produce a QR; use the link."))
+        print("Open on your phone (this run only):")
+        print(url)
+        print(ST.dim("The menu blocks here on purpose. Type q to stop the remote."))
+        while True:
+            if ask("q stops it > ").lower() == "q":
+                break
+            print("Still serving. q stops it.")
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3)
+        log_event("phone-remote", "Phone remote stopped", {})
+        print("Phone remote stopped; that link and token are dead.")
+
+
+# ================= 10. Black box viewer + safe undo =================
+def _sys_contains_redacted(value):
+    if value == "[redacted]":
+        return True
+    if isinstance(value, dict):
+        return any(_sys_contains_redacted(v) for v in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_sys_contains_redacted(v) for v in value)
+    return False
+
+
+def _sys_first(data, names, default=None):
+    for name in names:
+        if name in data:
+            return data[name]
+    return default
+
+
+def undo_event(event):
+    """Undo one recorded safe action. Returns (ok, plain detail).
+
+    Supported undo types: brightness, keep-awake, service, gpu-cap and
+    json-state (config/profile/favorite aliases when they carry a JSON
+    path inside CONFIG_DIR plus its prior data). Unknown, malformed or
+    redacted undo data is refused. Every change confirms first (GPU uses
+    the core sudo confirm) and verifies afterwards.
+    """
+    if isinstance(event, str):
+        event = next((x for x in black_box_events(2000) if x.get("id") == event), None)
+    if not isinstance(event, dict):
+        return False, "no such black-box event"
+    undo = event.get("undo")
+    if not isinstance(undo, dict):
+        return False, "that event recorded no safe undo"
+    if _sys_contains_redacted(undo):
+        return False, "undo data was redacted, so it cannot be replayed safely"
+    kind = str(undo.get("type", "")).lower().replace("_", "-")
+    print("Event: %s  %s" % (event.get("when", "?"), event.get("summary", "")))
+
+    def done(ok, detail):
+        if ok:
+            log_event("undo", "Undid %s" % (event.get("summary") or kind),
+                      {"event": event.get("id"), "type": kind, "detail": detail})
+        return bool(ok), detail
+
+    if kind == "brightness":
+        values = _sys_first(undo, ("values", "brightness", "before", "prior"))
+        if not isinstance(values, dict) or not values:
+            return False, "brightness undo has no screen map"
+        clean = {}
+        for name, value in values.items():
+            if (not re.fullmatch(r"[A-Za-z0-9_.:-]+", str(name))
+                    or isinstance(value, bool)
+                    or not isinstance(value, (int, float))
+                    or not 0 <= value <= 100):
+                return False, "brightness undo map is malformed"
+            clean[str(name)] = int(value)
+        actual = _brightness()
+        print("Brightness now: %s" % (actual if actual is not None else "n/a"))
+        if actual is None:
+            return False, "brightness is n/a here; nothing changed blind"
+        if not confirm("Restore brightness to %s?" % clean):
+            return False, "left as-is"
+        ok, detail = set_brightness_map(clean)
+        now = _brightness()
+        verified = bool(now) and all(
+            name in now and abs(float(now[name]) - value) < 1
+            for name, value in clean.items())
+        return done(ok and verified, "%s; verified: %s" % (detail, now))
+
+    if kind in ("keep-awake", "keepawake", "inhibit"):
+        want = _sys_first(undo, ("on", "enabled", "before", "prior"))
+        if not isinstance(want, bool):
+            return False, "keep-awake undo has no prior on/off"
+        actual = bool(_inhibit_pid())
+        print("Keep-awake now: %s" % ("on" if actual else "off"))
+        if actual == want:
+            return True, "already %s; nothing changed" % ("on" if want else "off")
+        if not confirm("Turn keep-awake %s?" % ("on" if want else "off")):
+            return False, "left as-is"
+        ok, detail = set_keep_awake(want)
+        return done(ok and bool(_inhibit_pid()) == want, detail)
+
+    if kind == "service":
+        key = _sys_first(undo, ("service", "key", "name"))
+        want = _sys_first(undo, ("up", "before_up", "before", "prior"))
+        if want is None and undo.get("action") in ("start", "stop"):
+            want = undo["action"] == "start"
+        if want is None and undo.get("state") in ("up", "down"):
+            want = undo["state"] == "up"
+        if key not in URLS or not isinstance(want, bool):
+            return False, "service undo is malformed"
+        actual = bool(service_is_up(key))
+        print("%s now: %s" % (key, "up" if actual else "down"))
+        if actual == want:
+            return True, "already %s; nothing changed" % ("up" if want else "down")
+        action = "start" if want else "stop"
+        if not confirm("%s %s?" % (action.capitalize(), key)):
+            return False, "left as-is"
+        ok, detail = service_change(key, action)
+        if key == "ollama" and not want:
+            return done(ok, detail + " (Ollama unload; its port may stay up)")
+        return done(ok and bool(service_is_up(key)) == want, detail)
+
+    if kind in ("gpu-cap", "gpu", "power-cap"):
+        watts = _sys_first(undo, ("watts", "before", "prior", "cap"))
+        if isinstance(watts, bool) or not isinstance(watts, (int, float)) \
+                or not 50 <= watts <= 400:
+            return False, "GPU-cap undo watts are malformed"
+        cap, temp = _gpu_extra()
+        print("GPU cap now: %s%s" % (
+            "%.0f W" % cap if cap else "n/a",
+            ", %.0f C" % temp if temp else ""))
+        # Core helper owns the sudo confirm and the read-back verification.
+        ok, detail = set_gpu_cap_confirmed(int(watts))
+        return done(ok, detail)
+
+    if kind in ("json-state", "json", "config", "profile", "profiles",
+                "favorite", "favorites", "deck-state"):
+        raw_path = _sys_first(undo, ("path", "file"))
+        data = _sys_first(undo, ("data", "value", "before", "prior"))
+        if kind == "deck-state" and not raw_path:
+            raw_path = DECK_STATE_FILE
+        if not isinstance(raw_path, str) or not isinstance(data, (dict, list)):
+            return False, "JSON undo needs a path and its prior JSON data"
+        path = _sys_expand_home(raw_path)
+        if not os.path.isabs(path):
+            path = os.path.join(CONFIG_DIR, path)
+        path = os.path.realpath(path)
+        if (not _sys_within(path, CONFIG_DIR) or path == os.path.realpath(CONFIG_DIR)
+                or not path.endswith(".json")
+                or path == os.path.realpath(BLACK_BOX_FILE)
+                or SECRET_RE.search(os.path.basename(path))):
+            return False, "JSON undo path is outside the deck config or unsafe"
+        if os.path.islink(path) or os.path.islink(path + ".old"):
+            return False, "JSON undo target or its .old is a symlink; refused"
+        print("JSON now: %s (%s)" % (
+            path, "%d bytes" % os.path.getsize(path) if os.path.isfile(path) else "missing"))
+        if not confirm("Restore that JSON? Current file gets a .old backup first."):
+            return False, "left as-is"
+        try:
+            if os.path.isfile(path):
+                shutil.copy2(path, path + ".old")
+                os.chmod(path + ".old", 0o600)
+        except OSError as e:
+            return False, "could not write .old backup: %s" % e
+        if not atomic_json(path, data):
+            return False, "could not write the restored JSON"
+        return done(load_json(path, None) == data,
+                    "JSON restored and read back; prior file kept as .old")
+
+    return False, "undo type %r is not in the safe list" % (kind or "(none)")
+
+
+def _sys_black_box_rows(query=""):
+    rows = list(reversed(black_box_events(2000)))
+    if query:
+        q = query.lower()
+        rows = [x for x in rows
+                if q in json.dumps(redact(x), sort_keys=True).lower()]
+    return rows
+
+
+def _sys_black_box_print(rows, limit=50):
+    if not rows:
+        print("Black box is empty (or nothing matches).")
+        return []
+    shown = rows[:limit]
+    for i, event in enumerate(shown):
+        mark = "  [undo]" if isinstance(event.get("undo"), dict) else ""
+        print(" %3d. %s  %-14s %s%s" % (
+            i + 1, event.get("when", "?"), event.get("kind", "?"),
+            str(event.get("summary", ""))[:120], mark))
+    if len(rows) > limit:
+        print(ST.dim("Showing newest %d of %d; search narrows it." % (limit, len(rows))))
+    return shown
+
+
+def black_box_menu():
+    def intro():
+        rows = _sys_black_box_rows()
+        return ["%d event(s), newest first. Private, redacted, bounded." % len(rows),
+                ST.dim("Only recorded safe undo types can be replayed.")]
+
+    def view():
+        query = ask("Search text [blank = newest]: ")
+        shown = _sys_black_box_print(_sys_black_box_rows(query))
+        if not shown:
+            return
+        event = _sys_pick(shown, "Event for detail")
+        if event:
+            print(json.dumps(redact(event), indent=2, sort_keys=True)[:4000])
+
+    def undo():
+        query = ask("Search text [blank = newest undoable]: ")
+        rows = [x for x in _sys_black_box_rows(query)
+                if isinstance(x.get("undo"), dict)]
+        shown = _sys_black_box_print(rows)
+        if not shown:
+            return
+        event = _sys_pick(shown, "Event to undo")
+        if event:
+            _ok, msg = undo_event(event)
+            print(msg)
+
+    submenu("Black box", [
+        ("View / search", "newest first, detail", view),
+        ("Undo a safe action", "confirm + verify", undo),
+    ], intro=intro)
+
+
+# ================= 11. Restore points =================
+def _sys_restore_allowed_rel(rel):
+    rel = str(rel).replace(os.sep, "/")
+    if re.fullmatch(r"\.local/bin/ai-[A-Za-z0-9._-]+", rel):
+        return True
+    prefixes = [".config/ai-model/", ".config/ai-bedtime/", "ai/bedtime/",
+                "ai/makecard/out/cards/", "ai/cards/"]
+    try:
+        cfg = os.path.relpath(os.path.realpath(CONFIG_DIR), os.path.realpath(HOME))
+    except ValueError:
+        cfg = ""
+    if cfg and not cfg.startswith(".."):
+        prefixes.append(cfg.replace(os.sep, "/").rstrip("/") + "/")
+    return any(rel.startswith(p) and len(rel) > len(p) for p in prefixes)
+
+
+def _sys_restore_excluded_rel(rel):
+    rel = str(rel).replace(os.sep, "/")
+    parts = rel.split("/")
+    if any(p in _SYS_RESTORE_EXCLUDED_DIRS for p in parts[:-1]):
+        return True
+    if parts[-1] in _SYS_RESTORE_EXCLUDED_DIRS:
+        return True
+    if rel.lower().endswith(_SYS_RESTORE_EXCLUDED_SUFFIXES):
+        return True
+    if SECRET_RE.search(rel):
+        return True
+    return False
+
+
+def _sys_restore_gather():
+    """Existing scripts/configs/cards only. No models, caches, secrets,
+    trash, exports, symlinks or invented giant paths."""
+    found, skipped, seen = [], 0, set()
+    home = os.path.realpath(HOME)
+
+    def add(path):
+        nonlocal skipped
+        if os.path.islink(path) or not os.path.isfile(path):
+            skipped += 1; return
+        real = os.path.realpath(path)
+        if real in seen or not _sys_within(real, home):
+            skipped += 1; return
+        rel = os.path.relpath(real, home).replace(os.sep, "/")
+        if not _sys_restore_allowed_rel(rel) or _sys_restore_excluded_rel(rel):
+            skipped += 1; return
+        size = os.path.getsize(real)
+        if size > _SYS_RESTORE_FILE_LIMIT:
+            skipped += 1; return
+        seen.add(real)
+        found.append({"path": real, "rel": rel, "size": size,
+                      "mode": 0o700 if os.access(real, os.X_OK) else 0o600,
+                      "mtime": int(os.path.getmtime(real))})
+
+    bindir = os.path.join(HOME, ".local", "bin")
+    if os.path.isdir(bindir) and not os.path.islink(bindir):
+        for name in sorted(os.listdir(bindir)):
+            if name.startswith("ai-"):
+                add(os.path.join(bindir, name))
+    roots = [CONFIG_DIR,
+             os.path.join(HOME, ".config", "ai-model"),
+             os.path.join(HOME, ".config", "ai-bedtime"),
+             os.path.join(HOME, "ai", "bedtime"),
+             os.path.join(HOME, "ai", "makecard", "out", "cards"),
+             os.path.join(HOME, "ai", "cards")]
+    for root in roots:
+        if not os.path.isdir(root) or os.path.islink(root):
+            continue
+        for base, dirs, names in os.walk(root, followlinks=False):
+            dirs[:] = sorted(
+                d for d in dirs
+                if d not in _SYS_RESTORE_EXCLUDED_DIRS
+                and not os.path.islink(os.path.join(base, d)))
+            for name in sorted(names):
+                add(os.path.join(base, name))
+    return sorted(found, key=lambda x: x["rel"]), skipped
+
+
+def _sys_restore_inspect(path):
+    """(manifest, error). Verifies shape, paths, sizes and every sha256."""
+    path = _sys_expand_home(str(path))
+    if (os.path.islink(path) or not os.path.isfile(path)
+            or not _sys_within(path, RESTORE_DIR)
+            or not path.endswith(".tar.gz")):
+        return None, "not a regular restore point inside %s" % RESTORE_DIR
+    try:
+        tar = tarfile.open(path, "r:gz")
+    except (OSError, tarfile.TarError):
+        return None, "restore point is unreadable/corrupt"
+    with tar:
+        members = tar.getmembers()
+        if len(members) > 10001:
+            return None, "restore point has too many members"
+        names = [m.name for m in members]
+        if len(names) != len(set(names)):
+            return None, "restore point has duplicate members"
+        for m in members:
+            parts = m.name.split("/")
+            if (not m.isreg() or "\\" in m.name or m.name.startswith("/")
+                    or any(p in ("", ".", "..") for p in parts)
+                    or not (m.name == "MANIFEST.json" or m.name.startswith("files/"))):
+                return None, "unsafe tar member refused: %s" % m.name[:120]
+        by_name = {m.name: m for m in members}
+        manifest_member = by_name.get("MANIFEST.json")
+        if manifest_member is None or manifest_member.size > 5 * 1024 * 1024:
+            return None, "manifest is missing or too large"
+        try:
+            manifest = json.loads(tar.extractfile(manifest_member).read().decode())
+        except Exception:
+            return None, "manifest is corrupt"
+        if (not isinstance(manifest, dict) or manifest.get("version") != 1
+                or not isinstance(manifest.get("files"), list)
+                or len(manifest["files"]) > 10000):
+            return None, "manifest has the wrong shape"
+        entries, total = {}, 0
+        for entry in manifest["files"]:
+            if not isinstance(entry, dict):
+                return None, "manifest file row is malformed"
+            rel = entry.get("path")
+            if (not isinstance(rel, str) or "\\" in rel or rel.startswith("/")
+                    or any(p in ("", ".", "..") for p in rel.split("/"))
+                    or rel in entries
+                    or not _sys_restore_allowed_rel(rel)
+                    or _sys_restore_excluded_rel(rel)
+                    or not re.fullmatch(r"[0-9a-f]{64}", str(entry.get("sha256", "")))
+                    or not isinstance(entry.get("size"), int)
+                    or not 0 <= entry["size"] <= _SYS_RESTORE_FILE_LIMIT
+                    or entry.get("mode") not in (0o600, 0o700)):
+                return None, "unsafe/malformed manifest path refused: %s" % str(rel)[:120]
+            entries[rel] = entry
+            total += entry["size"]
+        if total > _SYS_RESTORE_TOTAL_LIMIT:
+            return None, "restore point is too large"
+        if set(by_name) != {"MANIFEST.json"} | {"files/" + r for r in entries}:
+            return None, "tar members and manifest do not match"
+        for rel, entry in entries.items():
+            member = by_name["files/" + rel]
+            if member.size != entry["size"]:
+                return None, "size mismatch for %s" % rel
+            stream = tar.extractfile(member)
+            if stream is None or _sys_sha256_stream(stream) != entry["sha256"]:
+                return None, "sha256 mismatch for %s; archive refused" % rel
+    return manifest, None
+
+
+def create_restore_point(reason="manual", confirm_needed=True):
+    """Create and verify one dated private tar.gz. Returns path or None.
+
+    Pre-risky callers may pass confirm_needed=False only after their own
+    confirm for the risky action; this still prints exactly what it writes.
+    """
+    files, skipped = _sys_restore_gather()
+    if not files:
+        print("Restore point: no ai scripts/configs/cards exist to save.")
+        return None
+    total = sum(x["size"] for x in files)
+    if len(files) > 10000 or total > _SYS_RESTORE_TOTAL_LIMIT:
+        print(ST.fail("Restore point refused before writing: %d file(s), %s "
+                      "is over the safety bound." % (len(files), _sys_bytes(total))))
+        return None
+    clean_reason = redact(str(reason or "manual"))[:200]
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", clean_reason).strip("-.")[:40] or "manual"
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    dest = os.path.join(RESTORE_DIR, "MiTSUMi-%s-%s-%s.tar.gz"
+                        % (stamp, slug, secrets.token_hex(3)))
+    print("Restore point: %d file(s), %s -> %s"
+          % (len(files), _sys_bytes(total), dest))
+    print(ST.dim("ai-* scripts, ai configs, bedtime (no trash/exports), cards. "
+                 "%d skipped: secrets/models/caches/symlinks/oversize. ~/.ssh never."
+                 % skipped))
+    if confirm_needed and not confirm("Write that restore point?"):
+        print("Skipped."); return None
+    try:
+        os.makedirs(RESTORE_DIR, exist_ok=True)
+        os.chmod(RESTORE_DIR, 0o700)
+        for item in files:
+            item["sha256"] = _sys_sha256_file(item["path"])
+            if os.path.getsize(item["path"]) != item["size"]:
+                print(ST.fail("File changed while hashing: %s; no archive written."
+                              % item["rel"]))
+                return None
+        manifest = {
+            "format": "MiTSUMi restore point", "version": 1,
+            "created": _now(), "reason": clean_reason,
+            "files": [{"path": x["rel"], "sha256": x["sha256"],
+                       "size": x["size"], "mode": x["mode"]} for x in files],
+        }
+        fd, tmp = tempfile.mkstemp(prefix=".MiTSUMi-", suffix=".tmp", dir=RESTORE_DIR)
+        os.close(fd)
+        try:
+            raw = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode()
+            with tarfile.open(tmp, "w:gz") as tar:
+                info = tarfile.TarInfo("MANIFEST.json")
+                info.size, info.mode = len(raw), 0o600
+                info.mtime = int(time.time())
+                import io
+                tar.addfile(info, io.BytesIO(raw))
+                for item in files:
+                    info = tarfile.TarInfo("files/" + item["rel"])
+                    info.size, info.mode, info.mtime = \
+                        item["size"], item["mode"], item["mtime"]
+                    with open(item["path"], "rb") as f:
+                        tar.addfile(info, f)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, dest)
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+    except OSError as e:
+        print(ST.fail("Restore point failed: %s" % e))
+        return None
+    checked, error = _sys_restore_inspect(dest)
+    if error or not checked:
+        print(ST.fail("Restore point written but verification failed (%s); "
+                      "kept for inspection, not trusted: %s" % (error, dest)))
+        return None
+    print("Verified: %d file(s), manifest sha256s all match." % len(checked["files"]))
+    log_event("restore-point", "Created restore point (%s)" % slug,
+              {"files": len(files), "bytes": total, "name": os.path.basename(dest)})
+    return dest
+
+
+def _sys_restore_list():
+    if not os.path.isdir(RESTORE_DIR):
+        return []
+    rows = []
+    for name in os.listdir(RESTORE_DIR):
+        path = os.path.join(RESTORE_DIR, name)
+        if name.endswith(".tar.gz") and os.path.isfile(path) and not os.path.islink(path):
+            rows.append(path)
+    return sorted(rows, key=lambda p: os.path.getmtime(p), reverse=True)
+
+
+def _sys_restore_parent_safe(dest):
+    home = os.path.realpath(HOME)
+    parent = os.path.dirname(dest)
+    if not _sys_within(parent, home):
+        return False
+    cur = home
+    for part in os.path.relpath(parent, home).split(os.sep):
+        if part in ("", "."):
+            continue
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur) or (os.path.exists(cur) and not os.path.isdir(cur)):
+            return False
+    return True
+
+
+def restore_point(path):
+    """Preview, confirm, pre-backup, then restore. Returns True/False.
+
+    Every hash is verified before the confirm. Traversal, absolute paths,
+    links and non-allowlisted destinations refuse the whole archive.
+    Replaced files get .old; files absent from the archive are never deleted.
+    """
+    manifest, error = _sys_restore_inspect(path)
+    if error:
+        print(ST.fail("Refused: " + error))
+        return False
+    plan = []
+    for entry in manifest["files"]:
+        dest = os.path.join(os.path.realpath(HOME), *entry["path"].split("/"))
+        if (os.path.islink(dest) or os.path.islink(dest + ".old")
+                or not _sys_restore_parent_safe(dest)
+                or (os.path.exists(dest) and not os.path.isfile(dest))):
+            print(ST.fail("Unsafe destination refused before writing anything: %s"
+                          % entry["path"]))
+            return False
+        if not os.path.isfile(dest):
+            state = "new"
+        elif os.path.getsize(dest) == entry["size"] \
+                and _sys_sha256_file(dest) == entry["sha256"]:
+            state = "unchanged"
+        else:
+            state = "replaced"
+        plan.append((entry, dest, state))
+    counts = {s: sum(1 for _e, _d, x in plan if x == s)
+              for s in ("new", "replaced", "unchanged")}
+    print("Restore %s (%s, %s)" % (
+        os.path.basename(str(path)), manifest.get("created", "?"),
+        manifest.get("reason", "")))
+    print("Preview: %d new, %d replaced (.old first), %d unchanged. "
+          "Nothing is deleted." % (counts["new"], counts["replaced"], counts["unchanged"]))
+    changed = [x for x in plan if x[2] != "unchanged"]
+    for entry, _dest, state in changed[:20]:
+        print("  %-8s %s" % (state, entry["path"]))
+    if len(changed) > 20:
+        print(ST.dim("  ...and %d more changed file(s)" % (len(changed) - 20)))
+    if not changed:
+        print("Already identical; nothing written.")
+        return True
+    if not confirm("Restore exactly that preview?"):
+        print("Left as-is."); return False
+    pre = create_restore_point(reason="pre-restore", confirm_needed=False)
+    if pre is None and counts["replaced"]:
+        print(ST.fail("Pre-restore backup failed; restore aborted."))
+        return False
+    if pre:
+        print("Pre-restore point: %s" % pre)
+    try:
+        with tarfile.open(_sys_expand_home(str(path)), "r:gz") as tar:
+            for entry, dest, state in changed:
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                if state == "replaced":
+                    shutil.copy2(dest, dest + ".old")
+                    os.chmod(dest + ".old", 0o700 if os.access(dest, os.X_OK) else 0o600)
+                stream = tar.extractfile("files/" + entry["path"])
+                fd, tmp = tempfile.mkstemp(prefix=".MiTSUMi-restore-",
+                                           dir=os.path.dirname(dest))
+                try:
+                    h = hashlib.sha256()
+                    with os.fdopen(fd, "wb") as out:
+                        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                            h.update(chunk)
+                            out.write(chunk)
+                    if h.hexdigest() != entry["sha256"]:
+                        raise OSError("hash changed during restore: " + entry["path"])
+                    os.chmod(tmp, entry["mode"])
+                    os.replace(tmp, dest)
+                finally:
+                    if os.path.exists(tmp):
+                        os.remove(tmp)
+    except (OSError, tarfile.TarError, KeyError) as e:
+        print(ST.fail("Restore stopped partway: %s. Pre-restore point: %s"
+                      % (e, pre or "none (no replaced files)")))
+        return False
+    verified = all(os.path.isfile(dest) and _sys_sha256_file(dest) == entry["sha256"]
+                   for entry, dest, _state in changed)
+    print("Restore %s: %d file(s) written and sha256-checked."
+          % ("verified" if verified else "FAILED verification", len(changed)))
+    if verified:
+        log_event("restore-point", "Restored a restore point",
+                  {"name": os.path.basename(str(path)), "files": len(changed),
+                   "pre_restore": os.path.basename(pre) if pre else None})
+    return bool(verified)
+
+
+def restore_points_menu():
+    def intro():
+        rows = _sys_restore_list()
+        return ["%d restore point(s) in %s" % (len(rows), RESTORE_DIR),
+                ST.dim("Scripts/configs/cards only - no models, secrets or caches.")]
+
+    def choose():
+        rows = _sys_restore_list()
+        for i, path in enumerate(rows):
+            print(" %3d. %s  %s" % (i + 1, os.path.basename(path),
+                                     _sys_bytes(os.path.getsize(path))))
+        return _sys_pick(rows, "Restore point")
+
+    def create():
+        reason = ask("Reason [blank = manual]: ") or "manual"
+        create_restore_point(reason=reason, confirm_needed=True)
+
+    def inspect():
+        path = choose()
+        if not path:
+            return
+        manifest, error = _sys_restore_inspect(path)
+        if error:
+            print(ST.fail("Refused: " + error)); return
+        print("%s  %s  %d file(s), %s" % (
+            manifest.get("created", "?"), manifest.get("reason", ""),
+            len(manifest["files"]),
+            _sys_bytes(sum(x["size"] for x in manifest["files"]))))
+        for entry in manifest["files"][:50]:
+            print("  %-10s %s  sha256 %s..." % (
+                _sys_bytes(entry["size"]), entry["path"], entry["sha256"][:12]))
+        if len(manifest["files"]) > 50:
+            print(ST.dim("  ...and %d more" % (len(manifest["files"]) - 50)))
+        print("All manifest sha256s verified.")
+
+    def restore():
+        path = choose()
+        if path:
+            restore_point(path)
+
+    submenu("Restore points", [
+        ("Create now", "dated tar.gz + manifest", create),
+        ("List / inspect", "verify every sha256", inspect),
+        ("Restore", "preview, .old, pre-backup", restore),
+    ], intro=intro)

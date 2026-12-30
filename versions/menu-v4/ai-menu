@@ -25,6 +25,11 @@
 #
 #   ai-menu           normal menu
 #   ai-menu --plain   no color, no links (also NO_COLOR/TERM=dumb/non-tty)
+#   ai-menu --self-check  verify no menu section/entry is stale: every
+#                     action has a dispatch handler, shortcuts unique,
+#                     target commands exist, feature flags present
+#                     (ai-bedtime --adventure, ai-library). Exit 1 and
+#                     name each stale/missing piece plainly.
 #
 # Env overrides (testing): AI_STATE_FILE, AI_TAGS_FILE, AI_MODEL_GUIDE,
 # AI_LOAD_BIN, AI_BEDTIME_BIN, AI_LIBRARY_BIN, AI_NVIDIA_SMI,
@@ -885,11 +890,80 @@ def dispatch(action):
         print("?")
 
 
+BUILD = "menu-v4 2026-12-30"
+# Action -> external command it needs (None = internal/submenu).
+ACTION_COMMANDS = {
+    "start": "ai-nike", "bedtime": "ai-bedtime", "adventure": "ai-bedtime",
+    "prompt": "ai-prompt", "library": "ai-library", "lights": "ai-lights",
+    "keyboard": "ai-kbd", "status": "ai-gpu", "ollama": "ai-models",
+    "deep-card": "ai-makecard", "tavern": "ai-st", "kokoro": "ai-kok",
+    "missing": "ai-import", "load": "ai-load", "pick": "ai-load",
+}
+
+
+def self_check(which=None, help_for=None):
+    """Stale-section check (Jimi, 2026-12-30): a menu entry left over
+    from a previous build must be caught, not discovered by clicking.
+    Returns (ok, [problem lines])."""
+    which = which or shutil.which
+    problems = []
+    menus = [("main", MENU)] + [(k, [(v[0], v[1])])
+                                for k, v in SUBMENUS.items()]
+    seen_actions = set()
+    for menu_name, menu in menus:
+        shortcuts = {}
+        for section, items in menu:
+            if not items:
+                problems.append("STALE section %s/%s is empty"
+                                % (menu_name, section))
+            for shortcut, label, action in items:
+                seen_actions.add(action)
+                if shortcut in shortcuts:
+                    problems.append(
+                        "STALE shortcut %s reused in %s (%s, %s)"
+                        % (shortcut, menu_name, shortcuts[shortcut], label))
+                shortcuts[shortcut] = label
+                if action not in SUBMENUS and \
+                        action not in ACTION_COMMANDS and \
+                        action not in ("doctor", "services", "backup",
+                                       "stop", "guide", "import", "check",
+                                       "quick-card", "card-manager",
+                                       "fine-tune"):
+                    problems.append("STALE entry %s (%s) has no dispatch "
+                                    "handler" % (label, action))
+    for action, command in sorted(ACTION_COMMANDS.items()):
+        if action in seen_actions and not which(command):
+            problems.append("MISSING %s needs %s, not on PATH "
+                            "(not installed, or stale entry)"
+                            % (action, command))
+    # Feature-flag handshake: entry exists only if the build behind it
+    # actually supports it.
+    if help_for is None:
+        def help_for(command):
+            try:
+                out = subprocess.run([command, "--help"],
+                                     capture_output=True, text=True,
+                                     timeout=5)
+                return out.stdout + out.stderr
+            except Exception:
+                return ""
+    if which("ai-bedtime") and "--adventure" not in help_for("ai-bedtime"):
+        problems.append("STALE Adventure entry: ai-bedtime has no "
+                        "--adventure flag (older build installed)")
+    return (not problems), problems
+
+
 def main(argv):
     global ST
     ST = Style(plain="--plain" in argv)
+    if "--self-check" in argv:
+        ok, problems = self_check()
+        print("ai-menu %s self-check: %s" % (BUILD, "OK" if ok else "STALE"))
+        for problem in problems:
+            print("  " + problem)
+        return 0 if ok else 1
     if [a for a in argv if a not in ("--plain",)]:
-        sys.exit("usage: ai-menu [--plain]")
+        sys.exit("usage: ai-menu [--plain] [--self-check]")
     tip_i = 0
     try:
         while True:

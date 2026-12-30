@@ -405,5 +405,23 @@ class SmokeEveryPathTests(unittest.TestCase):
         self.assertEqual(out["kobold"], (False, None))
 
 
+class SelfCheckTests(unittest.TestCase):
+    def test_self_check_ok_when_all_present(self):
+        ok, problems = mod.self_check(
+            which=lambda c: "/bin/" + c,
+            help_for=lambda c: "usage --adventure --mode")
+        self.assertTrue(ok, problems)
+        self.assertEqual(problems, [])
+
+    def test_self_check_names_missing_and_stale(self):
+        ok, problems = mod.self_check(
+            which=lambda c: None if c in ("ai-library",) else "/bin/" + c,
+            help_for=lambda c: "usage, no flags here")
+        self.assertFalse(ok)
+        text = "\n".join(problems)
+        self.assertIn("ai-library", text)
+        self.assertIn("STALE Adventure", text)
+
+
 if __name__ == "__main__":
     unittest.main()
