@@ -1,0 +1,5 @@
+#!/bin/bash
+# ai-cf: one-shot card forge (quiet). Usage: ai-cf [--char "Name"] story.txt
+set -u
+if [ -z "${1:-}" ]; then echo "usage: ai-cf [--char \"Name\"] story.txt"; exit 1; fi
+python3 /home/tsumi/ai/forge-wizard.py "$@" 2>&1 | grep -vE "^[A-Z][a-z]+ [a-z]" | grep -E "Story loaded|Character:|GATE|Imported|Done|FAILED|Error" || true

@@ -1,0 +1,272 @@
+#!/bin/bash
+# ai-import — find loose models, organize into ~/ai/models, integrate into Ollama.
+#
+#   ai-import            scan + move + offer Ollama create per new model
+#   ai-import --scan     list only, change nothing
+#   ai-import --missing  report what's missing in ~/ai/models itself:
+#                        GGUFs not registered, GGUFs with no Ollama model,
+#                        stale Ollama links — read-only, changes nothing
+#   ai-import --ollama   offer Ollama create for GGUFs already in models/
+#                        with no Ollama model yet
+#   ai-import --init     build the registry from what's already in models/
+#                        (no moves, no creates)
+#   ai-import --yes      accept suggested Ollama names without asking
+#
+# Rules: never overwrite, skip duplicates / empty files / partial downloads,
+# flag .safetensors/.bin as needs-conversion (never moved). Ollama create is
+# disk/CPU only — safe anytime — but a new Ollama model only RUNS in forge
+# mode; while Kobold is up it will wait for VRAM like any other Ollama model.
+MODELS_DIR="$HOME/ai/models"
+MODELFILES_DIR="$HOME/.local/share/makecard/modelfiles"
+SCAN_YES=0
+MODE="import"
+
+for a in "$@"; do
+  case "$a" in
+    --scan) MODE="scan" ;;
+    --missing) MODE="missing" ;;
+    --ollama) MODE="ollama" ;;
+    --init) MODE="init" ;;
+    --yes) SCAN_YES=1 ;;
+    *) echo "unknown option: $a"; exit 1 ;;
+  esac
+done
+
+mkdir -p "$MODELS_DIR" "$MODELFILES_DIR"
+
+# --- slug: lowercase basename, no .gguf, no quant suffix, dashes only ---
+slug_for() {
+  local b s
+  b=$(basename "$1" .gguf | tr '[:upper:]' '[:lower:]')
+  s=$(echo "$b" | sed -E 's/[-_.]?(q[0-9]+(_[a-z0-9]+)?|iq[0-9]+(_[a-z0-9]+)?|imat)([-_.].*)?$//; s/[-_.]?imat$//')
+  echo "$s" | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//'
+}
+
+# --- stop token by model family (from filename); empty = omit the line ---
+stop_for() {
+  local n
+  n=$(basename "$1" | tr '[:upper:]' '[:lower:]')
+  case "$n" in
+    *qwen*) echo '<|im_end|>' ;;
+    *gemma*) echo '<end_of_turn>' ;;
+    *llama*|*stheno*|*dolphin*|*magnum*|*rocinante*|*mag-mell*|*mistral*|*castor*) echo '<|eot_id|>' ;;
+    *) echo '' ;;
+  esac
+}
+
+ctx_for() {
+  local c
+  c=$(ai-load --ctx "$1" 2>/dev/null)
+  [ -n "$c" ] && echo "$c" || echo 8192
+}
+
+# --- offer Ollama create for one GGUF already in models/ ---
+offer_create() {
+  local file="$1" base slug existing ans mf stop ctx free_mb size_mb
+  base=$(basename "$file")
+  # already linked in the registry?
+  existing=$(ai-conf ollama "$base" 2>/dev/null)
+  if [ -n "$existing" ]; then
+    echo "  $base -> $existing (already linked)"
+    return 0
+  fi
+  slug=$(slug_for "$base")
+  if [ -z "$slug" ]; then
+    echo "  $base: could not make an Ollama name, skipped"
+    return 0
+  fi
+  if ollama list 2>/dev/null | awk 'NR>1 {print $1}' | grep -qx "$slug"; then
+    echo "  $base -> $slug (already in Ollama, linking)"
+    ai-conf register "$base" "$slug" rp
+    return 0
+  fi
+  if [ "$SCAN_YES" = "1" ]; then
+    ans="$slug"
+  else
+    read -p "  Ollama name for $base [$slug] (Enter=accept, skip=skip): " ans
+    [ -z "$ans" ] && ans="$slug"
+    [ "$ans" = "skip" ] && { echo "  skipped $base"; return 0; }
+    slug="$ans"
+  fi
+  # disk check: Ollama copies the GGUF into its blob store
+  size_mb=$(stat -c %s "$file" 2>/dev/null || echo 0)
+  size_mb=$(( size_mb / 1024 / 1024 ))
+  free_mb=$(df -m --output=avail "$HOME/.ollama" 2>/dev/null | tail -1 | tr -d ' ')
+  if [ -n "$free_mb" ] && [ "$free_mb" -lt $(( size_mb + 2048 )) ]; then
+    echo "  WARNING: only ${free_mb}MB free, $base is ${size_mb}MB — create may fail for disk space."
+    if [ "$SCAN_YES" != "1" ]; then
+      read -p "  Create anyway? [y/N] " yn
+      [[ "$yn" =~ ^[Yy]$ ]] || { echo "  skipped $base"; return 0; }
+    fi
+  fi
+  mf="$MODELFILES_DIR/$slug.Modelfile"
+  ctx=$(ctx_for "$file")
+  {
+    echo "FROM $file"
+    echo "PARAMETER temperature 0.85"
+    echo "PARAMETER repeat_penalty 1.13"
+    echo "PARAMETER repeat_last_n 512"
+    echo "PARAMETER top_p 0.95"
+    echo "PARAMETER top_k 40"
+    echo "PARAMETER num_ctx $ctx"
+    stop=$(stop_for "$base")
+    [ -n "$stop" ] && echo "PARAMETER stop \"$stop\""
+  } > "$mf"
+  echo "  creating $slug (ctx $ctx)..."
+  if ollama create "$slug" -f "$mf" 2>&1 | tail -3; then
+    ai-conf register "$base" "$slug" rp
+    echo "  $base -> $slug (Modelfile kept at $mf)"
+  else
+    echo "  FAILED to create $slug — Modelfile kept at $mf for retry"
+  fi
+}
+
+# --- junk + needs-conversion report (list only, never delete) ---
+report_junk() {
+  local f
+  echo "-- junk in $MODELS_DIR (listed, never deleted) --"
+  for f in "$MODELS_DIR"/--* "$MODELS_DIR"/-m "$MODELS_DIR"/*.txt; do
+    [ -e "$f" ] && echo "  $(basename "$f")"
+  done
+  find "$MODELS_DIR" -maxdepth 1 -name '*.gguf' -type f -size 0 2>/dev/null | while read -r f; do
+    echo "  $(basename "$f") (0 bytes)"
+  done
+  echo "-- needs conversion (not moved) --"
+  { find "$HOME" -maxdepth 1 \( -name '*.safetensors' -o -name '*.bin' \) -type f 2>/dev/null
+    find "$HOME/Downloads" "$HOME/Desktop" "$HOME/ai" -maxdepth 2 \
+      \( -name '*.safetensors' -o -name '*.bin' \) -type f 2>/dev/null \
+      -not -path "$MODELS_DIR/*"
+  } | sort -u | head -20 | while read -r f; do
+    echo "  $f"
+  done
+}
+
+# --- --init: register what's already in models/, no moves, no creates ---
+if [ "$MODE" = "init" ]; then
+  echo "Registering GGUFs already in $MODELS_DIR ..."
+  for f in "$MODELS_DIR"/*.gguf; do
+    [ -e "$f" ] || continue
+    [ -s "$f" ] || { echo "  $(basename "$f"): empty, skipped"; continue; }
+    ai-conf register "$(basename "$f")" "-" rp
+  done
+  echo "Ollama models with no GGUF link (informational):"
+  ollama list 2>/dev/null | awk 'NR>1 {print $1}' | while read -r m; do
+    linked=$(ai-conf list 2>/dev/null | grep -F " $m" || true)
+    [ -z "$linked" ] && echo "  $m"
+  done
+  report_junk
+  echo "Done. Registry: ~/.config/ai-model/registry.json"
+  exit 0
+fi
+
+# --- --missing: report what's missing in models/ (read-only) ---
+# Reads the registry JSON directly — ai-conf rewrites the file on every
+# call, so it stays out of this path entirely.
+if [ "$MODE" = "missing" ]; then
+  echo "Missing-model report for $MODELS_DIR (nothing changed):"
+  reg=$(python3 -c "
+import json, os, sys
+p = os.path.expanduser('~/.config/ai-model/registry.json')
+try:
+    d = json.load(open(p))
+except Exception:
+    sys.exit(0)
+for m in d.get('models', []):
+    print(m['gguf'] + '|' + (m.get('ollama') or ''))
+" 2>/dev/null)
+  have_ollama=$(ollama list 2>/dev/null | awk 'NR>1 {print $1}')
+  n_ok=0; n_noollama=0; n_unreg=0; n_stale=0
+  for f in "$MODELS_DIR"/*.gguf; do
+    [ -e "$f" ] || continue
+    base=$(basename "$f")
+    size=$(du -h "$f" 2>/dev/null | cut -f1)
+    if [ ! -s "$f" ]; then echo "  EMPTY  $base (0 bytes, skipped)"; continue; fi
+    if ! printf '%s\n' "$reg" | awk -F'|' -v b="$base" '$1 == b {found=1} END {exit !found}'; then
+      echo "  NOT REGISTERED  $base ($size) — fix: ai-import --init"
+      n_unreg=$((n_unreg+1)); continue
+    fi
+    linked=$(printf '%s\n' "$reg" | awk -F'|' -v b="$base" '$1 == b {print $2}')
+    if [ -z "$linked" ]; then
+      echo "  NO OLLAMA MODEL  $base ($size) — fix: ai-import --ollama"
+      n_noollama=$((n_noollama+1)); continue
+    fi
+    if ! printf '%s\n' "$have_ollama" | grep -qx "$linked"; then
+      echo "  STALE LINK  $base ($size) -> $linked (not in ollama list)"
+      n_stale=$((n_stale+1)); continue
+    fi
+    echo "  OK  $base ($size) -> $linked"
+    n_ok=$((n_ok+1))
+  done
+  echo "Ollama models with no GGUF link (informational):"
+  printf '%s\n' "$have_ollama" | while read -r m; do
+    [ -z "$m" ] && continue
+    if ! printf '%s\n' "$reg" | awk -F'|' -v n="$m" '$2 == n {found=1} END {exit !found}'; then
+      echo "  $m"
+    fi
+  done
+  echo "Summary: $n_ok ok, $n_noollama no Ollama model, $n_unreg not registered, $n_stale stale links"
+  report_junk
+  exit 0
+fi
+
+# --- --ollama: offer create for GGUFs in models/ with no Ollama model ---
+if [ "$MODE" = "ollama" ]; then
+  echo "Offering Ollama create for unlinked GGUFs in $MODELS_DIR ..."
+  for f in "$MODELS_DIR"/*.gguf; do
+    [ -e "$f" ] || continue
+    [ -s "$f" ] || continue
+    offer_create "$f"
+  done
+  echo "Done."
+  exit 0
+fi
+
+# --- scan for loose GGUFs outside models/ ---
+echo "Scanning for loose models..."
+mapfile -t loose < <(
+  { find "$HOME" -maxdepth 1 -name '*.gguf' -type f 2>/dev/null
+    find "$HOME/Downloads" -maxdepth 2 -name '*.gguf' -type f 2>/dev/null
+    find "$HOME/Desktop" -maxdepth 1 -name '*.gguf' -type f 2>/dev/null
+    find "$HOME/ai" -maxdepth 2 -name '*.gguf' -type f -not -path "$MODELS_DIR/*" -not -path "$HOME/ai/voice/*" 2>/dev/null
+  } | grep -v -E '\.(part|crdownload|tmp|download)$' | sort -u
+)
+if [ ${#loose[@]} -eq 0 ]; then
+  echo "No loose .gguf files found."
+  report_junk
+  exit 0
+fi
+echo "Found ${#loose[@]} loose file(s):"
+for f in "${loose[@]}"; do echo "  $f"; done
+voice=$(find "$HOME/ai/voice" -maxdepth 1 -name '*.gguf' -type f 2>/dev/null)
+if [ -n "$voice" ]; then
+  echo "-- voice models in ~/ai/voice (left alone) --"
+  echo "$voice" | while read -r vf; do echo "  $vf"; done
+fi
+
+if [ "$MODE" = "scan" ]; then
+  report_junk
+  exit 0
+fi
+
+# --- move them in ---
+moved=()
+for f in "${loose[@]}"; do
+  base=$(basename "$f")
+  if [ ! -s "$f" ]; then echo "  $base: empty, skipped"; continue; fi
+  if [[ "$(echo "$base" | tr '[:upper:]' '[:lower:]')" == *kokoro* ]]; then echo "  $base: Kokoro voice model, not moved"; continue; fi
+  if [ -e "$MODELS_DIR/$base" ]; then echo "  $base: already in models/, skipped"; continue; fi
+  if mv -n "$f" "$MODELS_DIR/$base" 2>/dev/null; then
+    echo "  moved $base"
+    moved+=("$MODELS_DIR/$base")
+  else
+    echo "  FAILED to move $base"
+  fi
+done
+
+# --- offer Ollama create for what just moved ---
+if [ ${#moved[@]} -gt 0 ]; then
+  echo "Ollama integration for ${#moved[@]} new file(s):"
+  for f in "${moved[@]}"; do offer_create "$f"; done
+fi
+report_junk
+echo "Done. Registry: ~/.config/ai-model/registry.json"

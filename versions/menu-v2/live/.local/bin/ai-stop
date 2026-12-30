@@ -1,0 +1,6 @@
+#!/bin/bash
+pkill -f koboldcpp 2>/dev/null
+ollama ps | tail -n +2 | awk '{print $1}' | while read m; do ollama stop "$m" 2>/dev/null; done
+pkill -f "node server.js" 2>/dev/null
+docker stop kokoro-tts 2>/dev/null
+echo "Deck cleared."

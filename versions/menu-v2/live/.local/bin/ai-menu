@@ -1,0 +1,35 @@
+#!/bin/bash
+while true; do
+  echo ""
+  echo "=== AI deck ==="
+  echo "1) ai-nike      - full Nike stack"
+  echo "2) ai-forge     - forge a card from story (quiet)"
+  echo "3) ai-forge-v   - forge a card from story (verbose, watch it work)"
+  echo "4) ai-st        - SillyTavern only"
+  echo "5) ai-kok       - Kokoro TTS toggle"
+  echo "6) ai-gpu       - GPU + ollama status"
+  echo "7) ai-models    - list ollama models"
+  echo "8) ai-stop      - clear the deck"
+  echo "9) ai-innkeeper - SillyInnkeeper card manager"
+  echo "10) ai-model    - pick active model"
+  echo "11) ai-load     - load active model into KoboldCpp"
+  echo "12) ai-makecard - deep forge a card (makecard)"
+  echo "0) exit"
+  read -p "Pick: " c || break
+  case "$c" in
+    1) ai-nike ;;
+    2) read -p "Story file: " f; read -p "Character name (blank=auto): " n; if [ -n "$n" ]; then ai-forge --char "$n" "$f"; else ai-forge "$f"; fi ;;
+    3) read -p "Story file: " f; read -p "Character name (blank=auto): " n; if [ -n "$n" ]; then ai-forge-v --char "$n" "$f"; else ai-forge-v "$f"; fi ;;
+    4) ai-st ;;
+    5) ai-kok ;;
+    6) ai-gpu ;;
+    7) ai-models ;;
+    8) ai-stop ;;
+    9) ai-innkeeper ;;
+    10) ai-model ;;
+    11) ai-load ;;
+    12) ai-makecard ;;
+    0) break ;;
+    *) echo "?" ;;
+  esac
+done

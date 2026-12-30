@@ -1,0 +1,6 @@
+#!/bin/bash
+# Full Nike stack: Kokoro TTS + KoboldCpp (active model) + SillyTavern
+podman start kokoro-tts 2>/dev/null
+ai-load || exit 1
+ai-st
+echo "After Kobold finishes loading, hit Connect in SillyTavern."

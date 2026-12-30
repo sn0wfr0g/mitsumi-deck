@@ -1,0 +1,2 @@
+#!/bin/bash
+python3 /home/tsumi/ai/forge-wizard.py "$@"

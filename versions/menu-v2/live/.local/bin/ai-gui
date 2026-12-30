@@ -1,0 +1,98 @@
+#!/bin/bash
+# ai-gui — minimal kdialog GUI for the ai-menu stack.
+# Same scripts ai-menu uses: ai-model, ai-load, ai-nike, ai-stop, ai-import.
+MODELS_DIR="$HOME/ai/models"
+STATE_FILE="$HOME/.config/ai-model/current"
+
+need_kdialog() {
+  if ! command -v kdialog >/dev/null 2>&1; then
+    echo "kdialog not found. Install it with: rpm-ostree install kdialog (then reboot), or run ai-menu for the terminal version." >&2
+    if command -v konsole >/dev/null 2>&1; then
+      konsole -e ai-menu
+    fi
+    exit 1
+  fi
+}
+
+pick_model() {
+  mapfile -t files < <(find "$MODELS_DIR" -maxdepth 1 -name '*.gguf' -type f -printf '%s\t%p\n' | sort -n | cut -f2-)
+  if [ ${#files[@]} -eq 0 ]; then
+    kdialog --error "No .gguf files in $MODELS_DIR"
+    return
+  fi
+  current=""
+  [ -f "$STATE_FILE" ] && current=$(cat "$STATE_FILE")
+  args=()
+  for f in "${files[@]}"; do
+    base=$(basename "$f")
+    size=$(du -h --apparent-size "$f" | cut -f1)
+    state=off
+    [ "$base" = "$current" ] && state=on
+    # kdialog shows the item text and returns the tag: item must carry the
+    # name, not just the size (a size-only list is unreadable)
+    args+=("$base" "$base ($size)" "$state")
+  done
+  # kdialog wants exactly one item "on"
+  if ! printf '%s\n' "${args[@]}" | grep -qx on; then args[2]=on; fi
+  choice=$(kdialog --title "Pick a model" --radiolist "Active model (smallest first):" "${args[@]}")
+  [ -z "$choice" ] && return
+  mkdir -p "$(dirname "$STATE_FILE")"
+  echo "$choice" > "$STATE_FILE"
+  ctx=$(ai-load --ctx "$choice" 2>/dev/null || echo "?")
+  kdialog --msgbox "Active model: $choice\nLoad context: $ctx\n\nRun Load, or Full Nike stack."
+}
+
+show_status() {
+  current="none picked"
+  [ -f "$STATE_FILE" ] && current=$(cat "$STATE_FILE")
+  kob="down"
+  kresp=$(curl -s -m 3 http://127.0.0.1:5001/v1/models 2>/dev/null)
+  if [ -n "$kresp" ]; then
+    kname=$(echo "$kresp" | grep -o '"id": *"[^"]*"' | head -1 | sed 's/.*"id": *"\([^"]*\)".*/\1/')
+    kob="up — ${kname:-unknown model}"
+  fi
+  st="down"
+  code=$(curl -s -m 3 -o /dev/null -w '%{http_code}' http://127.0.0.1:8000 2>/dev/null)
+  [ "$code" = "200" ] && st="up — http://127.0.0.1:8000"
+  kok="down"
+  podman ps --format '{{.Names}}' 2>/dev/null | grep -q '^kokoro-tts$' && kok="up"
+  oll=$(ollama ps 2>/dev/null | tail -n +2 | awk '{print $1}' | tr '\n' ' ')
+  [ -z "$oll" ] && oll="none"
+  kdialog --msgbox "Active model: $current\n\nKoboldCpp: $kob\nSillyTavern: $st\nKokoro TTS: $kok\nOllama running: $oll"
+}
+
+run_in_terminal() {
+  # $1 = ai-load, ai-nike or ai-import; long runs show live in a terminal window
+  if command -v konsole >/dev/null 2>&1; then
+    konsole --hold -e "$1"
+  else
+    out=$("$1" 2>&1 | tail -20)
+    kdialog --msgbox "$out"
+  fi
+}
+
+stop_all() {
+  out=$(ai-stop 2>&1)
+  kdialog --msgbox "${out:-Stopped.}"
+}
+
+need_kdialog
+while true; do
+  choice=$(kdialog --title "AI deck" --menu "Pick something:" \
+    1 "Full Nike stack (Kokoro + Kobold + SillyTavern)" \
+    2 "Pick active model" \
+    3 "Load active model" \
+    4 "Stop everything" \
+    5 "Status" \
+    6 "Scan for loose models (ai-import)" \
+    0 "Exit")
+  case "$choice" in
+    1) run_in_terminal ai-nike ;;
+    2) pick_model ;;
+    3) run_in_terminal ai-load ;;
+    4) stop_all ;;
+    5) show_status ;;
+    6) run_in_terminal ai-import ;;
+    0|"") break ;;
+  esac
+done

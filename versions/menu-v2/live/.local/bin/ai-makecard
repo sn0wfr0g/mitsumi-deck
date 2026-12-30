@@ -1,0 +1,165 @@
+#!/bin/bash
+# ai-makecard — the deep forge, as an ai-menu submenu.
+# Reuses Jimi's own makecard script (~/.local/bin/makecard): sources everything
+# up to its menu loop, so his file stays untouched and future edits flow
+# through. Only the options Jimi kept are on this menu — punch-up, harness,
+# transform, replace, cast and cards were cut Dec 10 (he called them dumb /
+# pointless / not working) and still live in `mc`.
+# Card tools run on Ollama, and Ollama 500s while KoboldCpp holds the VRAM,
+# so entering with Kobold up asks whether to stop it first (default: no).
+MC="$HOME/.local/bin/makecard"
+AI="$HOME/ai/makecard"
+KOBOLD_STOPPED=0
+
+[ -f "$MC" ] || { echo "makecard not found at $MC"; exit 1; }
+
+# the patched card.py (story fingerprint + ai-conf roles) — warn if it's old
+if ! grep -q "story_fingerprint" "$AI/card.py" 2>/dev/null; then
+  echo "WARNING: $AI/card.py is the old version without the stale-story fix."
+  echo "         Re-install the patched card.py before forging."
+fi
+
+# source makecard's functions, stopping before its menu loop
+eval "$(sed -n '1,/^while true; do$/p' "$MC" | head -n -1)"
+unset -f doctor  # dropped: ai-gpu covers it
+
+# --- overrides: the three the menu fixes (Dec 10) ---
+
+# rerun one stage: was a bare "stage id >" prompt over an unnumbered grep
+# list. Now a numbered picker with a plain description per stage.
+declare -A STAGE_DESC=(
+  [00_dossier]="the plan: name, body, kinks, psyche"
+  [01_anatomy]="body detail"
+  [02_body]="presence and voice"
+  [02_wardrobe]="clothes"
+  [03_sex]="sexual profile"
+  [04_psyche]="psychology"
+  [05_relation]="relationship to you"
+  [06_scenario]="opening scene"
+  [07_first]="first message"
+  [08_example]="example dialogue"
+  [09_rules]="behavior rules"
+  [10_greet]="alternate greetings"
+)
+one_stage() {
+  say "rerun one stage — rebuild just that section, leave the rest alone"
+  mapfile -t ids < <(grep -o '^    ("[0-9a-z_]*"' "$AI/card.py" | tr -d ' ("')
+  local i=1
+  for s in "${ids[@]}"; do printf '%2d) %-12s %s\n' "$i" "$s" "${STAGE_DESC[$s]:-}"; i=$((i+1)); done
+  read -rp "stage number (or name, blank to skip) > " pick
+  [ -z "$pick" ] && { pause; return; }
+  local stage=""
+  if [[ "$pick" =~ ^[0-9]+$ ]] && [ "$pick" -ge 1 ] && [ "$pick" -le "${#ids[@]}" ]; then
+    stage="${ids[$((pick-1))]}"
+  else
+    stage="$pick"
+  fi
+  python3 "$AI/card.py" "$STORY" --only "$stage"
+  pause
+}
+
+# review: makecard lists .json files but opens "$s.md" (blank editor).
+# Now a numbered list; type a number or a name, opens the real .json.
+review() {
+  say "sections"
+  mapfile -t secs < <(ls -1 "$OUT/sections"/*.json 2>/dev/null | sed 's#.*/##;s/\.json$//')
+  if [ "${#secs[@]}" -eq 0 ]; then
+    echo "no sections yet — run a build first."
+    pause; return
+  fi
+  local i=1
+  for s in "${secs[@]}"; do printf '%2d) %s\n' "$i" "$s"; i=$((i+1)); done
+  read -rp "open which number (or name, blank to skip) > " pick
+  [ -z "$pick" ] && { pause; return; }
+  local s=""
+  if [[ "$pick" =~ ^[0-9]+$ ]] && [ "$pick" -ge 1 ] && [ "$pick" -le "${#secs[@]}" ]; then
+    s="${secs[$((pick-1))]}"
+  else
+    s="${pick%.json}"
+  fi
+  [ -f "$OUT/sections/$s.json" ] && "${EDITOR:-nano}" "$OUT/sections/$s.json" || echo "no such section: $s"
+  pause
+}
+
+# models: was list + rebuild/pull/set-struct-by-sed. Now it lists Ollama
+# models and lets you pick which ones the forge runs on — the pick lands
+# in the ai-conf registry, which the patched card.py reads.
+models() {
+  say "Ollama models"
+  ollama list
+  echo
+  echo "Forge uses: prose=$(ai-conf prose)  struct=$(ai-conf struct)"
+  echo "1) pick prose model   2) pick struct model   3) rebuild stheno-card   4) pull a model"
+  read -rp "> " c
+  case "$c" in
+    1|2)
+      read -rp "model name > " t
+      [ -z "$t" ] && { pause; return; }
+      if ollama list 2>/dev/null | awk 'NR>1 {print $1}' | grep -qx "$t"; then
+        if [ "$c" = "1" ]; then ai-conf set prose "$t"; role=prose; else ai-conf set struct "$t"; role=struct; fi
+        echo "forge $role is now $t"
+      else
+        echo "no such model in Ollama — check the name, or pull it first (option 4)"
+      fi ;;
+    3) ollama create stheno-card -f "$HOME/.local/share/makecard/Modelfile" ;;
+    4) read -rp "tag > " t; ollama pull "$t" ;;
+  esac
+  pause
+}
+
+# --- VRAM guard: Kobold up means Ollama builds may 500 ---
+if curl -s -m 3 -o /dev/null http://127.0.0.1:5001/api/v1/model; then
+  running=$(curl -s -m 3 http://127.0.0.1:5001/v1/models 2>/dev/null | sed -n 's/.*"id": *"koboldcpp\/\([^"]*\)".*/\1/p' | head -1)
+  echo "KoboldCpp is up${running:+ with $running} — makecard runs on Ollama and needs the VRAM."
+  read -rp "Stop Kobold first? [y/N] " ans
+  if [[ "$ans" =~ ^[Yy]$ ]]; then
+    pkill -f "koboldcpp.*--port 5001" 2>/dev/null
+    for i in $(seq 1 15); do
+      curl -s -m 2 -o /dev/null http://127.0.0.1:5001/api/v1/model || break
+      sleep 1
+    done
+    if curl -s -m 2 -o /dev/null http://127.0.0.1:5001/api/v1/model; then
+      echo "Kobold didn't stop — run ai-stop and try again."
+      exit 1
+    fi
+    KOBOLD_STOPPED=1
+    echo "Kobold stopped for the forge."
+  else
+    echo "Keeping Kobold up — Ollama builds may fail while VRAM is full."
+  fi
+fi
+
+trap 'if [ "$KOBOLD_STOPPED" = 1 ]; then echo "Kobold was stopped for the forge — run ai-nike to get back to RP."; fi' EXIT
+
+while true; do
+  echo ""
+  chars=$(wc -m < "$STORY" 2>/dev/null || echo 0)
+  printf '\033[1mmakecard — deep forge\033[0m  story.txt: %s chars\n' "$chars"
+  if [ "$chars" -lt 1000 ]; then
+    echo "NOTE: story is very short — a build will invent most of her."
+    echo "      Put the real story in first with option 2."
+  fi
+  echo "Loop: 2 write the story, 3 build the card, 10 install it."
+  echo ""
+  cat <<'MENU'
+ 1 service control    - start/stop Ollama, view its logs
+ 2 edit story         - open story.txt in your editor
+ 3 full build         - run all stages, write the card
+ 4 rerun one stage    - rebuild just one section (pick by number)
+ 5 review sections    - list sections, open one by number
+ 6 assemble only      - rebuild the card file from built sections (no model calls)
+ 7 models             - list Ollama models, pick the forge's models
+ 8 condense story     - shrink a story that's over the limit
+ 9 lorebook           - build lorebook entries from the dossier
+10 install to ST      - copy the newest card into SillyTavern
+ q quit (back to ai-menu)
+   (punch-up, harness, transform, replace, cast, cards still live in mc)
+MENU
+  read -rp "> " c || break
+  case "$c" in
+    1) service ;; 2) edit_story ;; 3) build ;; 4) one_stage ;; 5) review ;;
+    6) assemble_only ;; 7) models ;; 8) condense ;; 9) lorebook ;; 10) stinstall ;; q) break ;;
+    "") ;;  # blank Enter just redisplays the menu
+    *) echo "?" ;;
+  esac
+done

@@ -1,0 +1,7 @@
+#!/bin/bash
+export PATH="$HOME/.local/share/fnm:$PATH"
+eval "$(fnm env --use-on-cd --shell bash)"
+fnm use 20
+cd ~/SillyInnkeeper/server && nohup npm start > /tmp/innkeeper.log 2>&1 &
+sleep 3
+curl -s -m 5 -o /dev/null http://127.0.0.1:48912 && echo "Innkeeper up: http://127.0.0.1:48912" || echo "not responding - check /tmp/innkeeper.log"

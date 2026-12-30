@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""ai-conf — the model registry: roles + GGUF <-> Ollama provenance.
+
+Registry: ~/.config/ai-model/registry.json
+  {"roles": {"prose": ..., "struct": ..., "condense": ..., "judge": ..., "wizard": ...},
+   "models": [{"gguf": ..., "size_mb": ..., "ollama": ...|null,
+               "purpose": "rp", "flags": ""}]}
+
+Usage:
+  ai-conf <role>              print the Ollama model for a role
+  ai-conf roles               list all roles
+  ai-conf list                list registered GGUFs with Ollama status
+  ai-conf ollama <gguf>       print the Ollama name for a GGUF (or nothing)
+  ai-conf register <gguf> <ollama|-> <purpose> [flags]   upsert a row
+  ai-conf set <role> <model>  point a role at a model
+"""
+import json
+import os
+import sys
+
+REG_PATH = os.path.join(os.path.expanduser("~"), ".config", "ai-model",
+                        "registry.json")
+
+DEFAULT_ROLES = {
+    "prose": "stheno-card",
+    "struct": "hf.co/bartowski/L3-8B-Stheno-v3.2-GGUF:Q4_K_M",
+    "condense": "stheno-8b",
+    "judge": "qwen2.5:14b",
+    "wizard": "stheno-8b",
+}
+
+
+def load():
+    if os.path.exists(REG_PATH):
+        with open(REG_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        data.setdefault("roles", dict(DEFAULT_ROLES))
+        data.setdefault("models", [])
+        return data
+    return {"roles": dict(DEFAULT_ROLES), "models": []}
+
+
+def save(data):
+    os.makedirs(os.path.dirname(REG_PATH), exist_ok=True)
+    with open(REG_PATH, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+
+
+def main():
+    args = sys.argv[1:]
+    if not args:
+        sys.exit(__doc__)
+    cmd = args[0]
+    data = load()
+
+    if cmd == "roles":
+        for role, model in data["roles"].items():
+            print(f"{role:<9} {model}")
+        save(data)
+        return
+
+    if cmd == "list":
+        if not data["models"]:
+            print("registry empty — run: ai-import --init")
+            save(data)
+            return
+        for m in sorted(data["models"], key=lambda r: r["gguf"].lower()):
+            oll = m.get("ollama") or "(no ollama model)"
+            print(f"{m['gguf']:<60} {oll}")
+        save(data)
+        return
+
+    if cmd == "ollama":
+        if len(args) < 2:
+            sys.exit("usage: ai-conf ollama <gguf-file>")
+        for m in data["models"]:
+            if m["gguf"] == args[1] and m.get("ollama"):
+                print(m["ollama"])
+                break
+        save(data)
+        return
+
+    if cmd == "register":
+        if len(args) < 4:
+            sys.exit("usage: ai-conf register <gguf> <ollama|-> <purpose> [flags]")
+        gguf, ollama, purpose = args[1], args[2], args[3]
+        flags = args[4] if len(args) > 4 else ""
+        ollama = None if ollama == "-" else ollama
+        size_mb = 0
+        path = os.path.join(os.path.expanduser("~"), "ai", "models", gguf)
+        if os.path.exists(path):
+            size_mb = os.path.getsize(path) // (1024 * 1024)
+        for m in data["models"]:
+            if m["gguf"] == gguf:
+                m.update({"size_mb": size_mb or m.get("size_mb", 0),
+                          "ollama": ollama if ollama is not None else m.get("ollama"),
+                          "purpose": purpose, "flags": flags})
+                break
+        else:
+            data["models"].append({"gguf": gguf, "size_mb": size_mb,
+                                   "ollama": ollama, "purpose": purpose,
+                                   "flags": flags})
+        save(data)
+        print(f"registered {gguf} -> {ollama or '(no ollama model)'}")
+        return
+
+    if cmd == "set":
+        if len(args) < 3:
+            sys.exit("usage: ai-conf set <role> <model>")
+        data["roles"][args[1]] = args[2]
+        save(data)
+        print(f"{args[1]} = {args[2]}")
+        return
+
+    # bare role name: print its model
+    if cmd in data["roles"]:
+        print(data["roles"][cmd])
+        save(data)
+        return
+    sys.exit(f"unknown role or command: {cmd} (roles: {', '.join(data['roles'])})")
+
+
+if __name__ == "__main__":
+    main()

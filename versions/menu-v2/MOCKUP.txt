@@ -1,0 +1,61 @@
+Static mockup only — plain text, no escape codes. Example state is invented
+for layout (Rocinante running); real header values come from live probes.
+Color notes are in [brackets] at the end, not part of the screen.
+
+========================================================================
+MITSUMI                                      selekta - RTX 3060
+Picked   Rocinante-12B-v1.1.Q5_K_M        24576 ctx - 8.13 GiB
+Running  Rocinante-12B-v1.1.Q5_K_M        Kobold up
+Services Tavern up - Kokoro up - Innkeeper down
+VRAM     10,914 / 12,288 MiB used - 1,374 MiB free
+------------------------------------------------------------------------
+PLAY
+  1  Start Mitsumi                        ai-nike
+  2  Pick a model                         60 models, filtered
+  3  Load / switch model                  ai-load
+  4  Model guide                          which model for what
+
+MAKE
+  5  Quick card                           ai-forge
+  6  Deep card                            ai-makecard
+  7  Card manager                         ai-innkeeper
+  8  Train a model                        not wired yet
+
+MODELS
+  9  Import loose models                  ai-import
+ 10  Check a model                        ai-load --plan
+ 11  Ollama models                        ai-models
+
+SYSTEM
+ 12  Status                               ai-gpu
+ 13  Services                             Tavern / Kokoro
+ 14  Stop everything                      ai-stop
+
+  0  Quit
+Tip: SillyTavern context should match the loaded model.
+> 
+========================================================================
+
+Picker, after choosing RP / story:
+
+Pick a model - RP / story (26)
+  1  * Rocinante-12B-v1.1.Q5_K_M           24576 ctx   8.13 GiB
+  2    MN-12B-Mag-Mell-R1.Q4_K_M           32768 ctx   6.96 GiB
+  3    UnslopNemo-12B-v4.1.Q4_K_M          32768 ctx   6.96 GiB
+  4    Llama-3.1-8B-Stheno-v3.4.Q5_K_M     32768 ctx   5.34 GiB
+  5    unholy-v2-13b.Q4_K_M                 4096 ctx   7.33 GiB
+  ...  (rest alphabetical)
+  /  Search      0  Back
+> 
+
+[* = running in this example. A picked-but-not-running model gets o instead.]
+
+Color, described:
+- MITSUMI bold cyan; PLAY/MAKE/MODELS/SYSTEM bold muted violet, all same.
+- Numbers bold accent; labels alternate default / muted blue-grey by row,
+  foreground only, no background striping.
+- Right-hand command column and tip dim.
+- up green, down dim grey, mismatch/warning amber, red only on failure.
+- "Tavern up", "Kobold up", "Innkeeper up" are OSC 8 Ctrl-click links to
+  their local URLs, only while probed up. Kokoro stays plain text.
+- NO_COLOR, TERM=dumb, non-TTY, or --plain: exactly this text, zero escapes.

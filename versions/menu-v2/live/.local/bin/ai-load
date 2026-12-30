@@ -1,0 +1,459 @@
+#!/usr/bin/env python3
+# ai-load — load a GGUF into KoboldCpp with a context that actually fits.
+# Usage:
+#   ai-load               load the model picked by ai-model
+#   ai-load <file>        load a model (bare name, rp/foo.gguf, or full path)
+#   ai-load <file> <ctx>  load with an explicit context size
+#   ai-load --ctx <file>  print the context size that would be used
+#   ai-load --plan <file> show the VRAM calculation behind that context
+#
+# Context comes from the model's real GGUF metadata (layers, KV heads,
+# key/value length, trained context), q8 KV cache (--quantkv 1, always),
+# and the GPU's total VRAM minus a reserve. Sliding-window/hybrid savings
+# are deliberately ignored, so the estimate errs on the safe side.
+# Before launching it checks actual free VRAM: a planned context that
+# barely misses is stepped down to the largest tier that fits, and it
+# refuses only when even the smallest context won't fit (or an explicit
+# context won't), naming the processes hogging the GPU. If Kobold
+# dies during load it says so at once and shows the log's error lines.
+import json, math, os, re, shutil, struct, subprocess, sys, time
+import urllib.request
+from urllib.parse import urlparse
+
+MODELS = os.environ.get("AI_MODELS_DIR", os.path.expanduser("~/ai/models"))
+STATE = os.environ.get("AI_STATE_FILE",
+                       os.path.expanduser("~/.config/ai-model/current"))
+KOBOLD = os.environ.get("KOBOLD_BIN", "/home/tsumi/koboldcpp")
+URL = os.environ.get("AI_KOBOLD_URL", "http://127.0.0.1:5001").rstrip("/")
+PORT = urlparse(URL).port or 5001
+LOG = os.environ.get("AI_KOBOLD_LOG", "/tmp/kobold.log")
+SMI = os.environ.get("AI_NVIDIA_SMI", "nvidia-smi")
+SKIP = {"img", "sdxl", "chroma", "encoders", ".cache"}
+TIERS = [32768, 24576, 16384, 12288, 8192, 6144, 4096, 3072, 2048, 1024]
+RESERVE_MIB = 1536     # desktop + compute buffers + headroom, nominal plan
+HEADROOM_MIB = 512     # compute buffers/headroom on top of file+KV, preflight
+EXTRA_TOKENS = 256     # KoboldCpp adds this to the requested context
+FALLBACK_KV_MIB = 2048 # assumed KV when metadata is unreadable
+
+# ---------- GGUF metadata (same parser as gguf-audit.py) ----------
+FIXED = {0: ("<B", 1), 1: ("<b", 1), 2: ("<H", 2), 3: ("<h", 2),
+         4: ("<I", 4), 5: ("<i", 4), 6: ("<f", 4), 7: ("<B", 1),
+         10: ("<Q", 8), 11: ("<q", 8), 12: ("<d", 8)}
+
+def _string(f):
+    n = struct.unpack("<Q", f.read(8))[0]
+    return f.read(n).decode("utf-8", "replace")
+
+def _value(f, typ, keep=True):
+    if typ in FIXED:
+        fmt, size = FIXED[typ]
+        data = f.read(size)
+        return struct.unpack(fmt, data)[0] if keep else None
+    if typ == 8:
+        s = _string(f)
+        return s if keep else None
+    if typ == 9:
+        etyp = struct.unpack("<I", f.read(4))[0]
+        n = struct.unpack("<Q", f.read(8))[0]
+        if etyp in FIXED:
+            fmt, size = FIXED[etyp]
+            if keep and n <= 512:
+                return [struct.unpack(fmt, f.read(size))[0] for _ in range(n)]
+            f.seek(size * n, 1)
+            return None
+        if etyp == 8:
+            for _ in range(n):
+                f.seek(struct.unpack("<Q", f.read(8))[0], 1)
+            return None
+        raise ValueError("bad array type %s" % etyp)
+    raise ValueError("bad value type %s" % typ)
+
+def metadata(path):
+    with open(path, "rb") as f:
+        if f.read(4) != b"GGUF":
+            raise ValueError("not a GGUF file")
+        version = struct.unpack("<I", f.read(4))[0]
+        if version < 2:
+            raise ValueError("GGUF v%s too old" % version)
+        f.read(8)  # tensor count
+        count = struct.unpack("<Q", f.read(8))[0]
+        out = {}
+        for _ in range(count):
+            key = _string(f)
+            typ = struct.unpack("<I", f.read(4))[0]
+            keep = not key.startswith("tokenizer.")
+            val = _value(f, typ, keep)
+            if keep and val is not None:
+                out[key] = val
+        return out
+
+# ---------- model collection / resolution ----------
+def all_paths():
+    """Text GGUFs at the top and one level down, image folders excluded."""
+    found = []
+    if not os.path.isdir(MODELS):
+        return found
+    for name in sorted(os.listdir(MODELS)):
+        p = os.path.join(MODELS, name)
+        if os.path.isfile(p) and name.lower().endswith(".gguf"):
+            found.append(p)
+        elif os.path.isdir(p) and name not in SKIP:
+            for sub in sorted(os.listdir(p)):
+                q = os.path.join(p, sub)
+                if os.path.isfile(q) and sub.lower().endswith(".gguf"):
+                    found.append(q)
+    return found
+
+def rel(p):
+    return os.path.relpath(p, MODELS)
+
+def _primary(paths):
+    return sorted(paths, key=lambda p: (rel(p).count(os.sep), rel(p)))[0]
+
+def deduped():
+    """[(primary_path, [all relative copies])], hardlinks counted once."""
+    by_inode = {}
+    for p in all_paths():
+        by_inode.setdefault(os.stat(p).st_ino, []).append(p)
+    rows = [(_primary(ps), sorted(rel(p) for p in ps)) for ps in by_inode.values()]
+    return sorted(rows, key=lambda r: os.path.basename(r[0]).lower())
+
+def resolve(want):
+    if not want.lower().endswith(".gguf"):
+        sys.exit("Not a .gguf text model: %s" % want)
+    parts = os.path.relpath(os.path.abspath(os.path.join(MODELS, want))
+                            if not os.path.isabs(want) else want, MODELS).split(os.sep)
+    if parts and parts[0] in SKIP:
+        sys.exit("Image/other-work folder, not loadable here: %s" % want)
+    if os.path.isfile(want):
+        return os.path.abspath(want)
+    if os.sep in want:
+        candidate = os.path.join(MODELS, want)
+        if os.path.isfile(candidate):
+            return candidate
+        sys.exit("Model not found: %s" % want)
+    matches = {}
+    for p in all_paths():
+        if os.path.basename(p) == want:
+            matches.setdefault(os.stat(p).st_ino, []).append(p)
+    if not matches:
+        sys.exit("Model not found: %s" % want)
+    if len(matches) > 1:
+        places = sorted(rel(p) for ps in matches.values() for p in ps)
+        sys.exit("Ambiguous: '%s' is different files in more than one place "
+                 "— say which one:\n  %s" % (want, "\n  ".join(places)))
+    return _primary(next(iter(matches.values())))
+
+# ---------- GPU ----------
+def _smi(args):
+    try:
+        r = subprocess.run([SMI] + args, capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.stdout if r.returncode == 0 else None
+
+def gpu_mib(field):
+    out = _smi(["--query-gpu=memory." + field,
+                "--format=csv,noheader,nounits"])
+    if out:
+        for line in out.splitlines():
+            line = line.strip()
+            if line.isdigit():
+                return int(line)
+    return None
+
+_total = []
+def gpu_total():
+    if not _total:
+        _total.append(gpu_mib("total") or 12288)
+    return _total[0]
+
+def compute_apps():
+    out = _smi(["--query-compute-apps=pid,process_name,used_memory",
+                "--format=csv,noheader,nounits"]) or ""
+    apps = []
+    for line in out.splitlines():
+        parts = [x.strip() for x in line.split(",")]
+        if len(parts) >= 3 and parts[0].isdigit() and parts[-1].isdigit():
+            apps.append((int(parts[0]), ",".join(parts[1:-1]), int(parts[-1])))
+    return sorted(apps, key=lambda a: -a[2])
+
+# ---------- context planning ----------
+def plan(path):
+    size = os.path.getsize(path)
+    p = {"path": path, "size_bytes": size, "weights_mib": size / 1048576,
+         "total_mib": gpu_total(), "fallback": None, "arch": None,
+         "train": None, "kv_per_token": None}
+    p["budget_mib"] = p["total_mib"] - RESERVE_MIB
+    try:
+        m = metadata(path)
+        arch = m["general.architecture"]
+        g = lambda s: m.get("%s.%s" % (arch, s))
+        train, layers = g("context_length"), g("block_count")
+        embd, heads, kv = (g("embedding_length"), g("attention.head_count"),
+                           g("attention.head_count_kv"))
+        if not all([train, layers, embd, heads, kv]):
+            raise ValueError("missing architecture fields")
+        klen = g("attention.key_length") or embd // heads
+        vlen = g("attention.value_length") or embd // heads
+        kv_heads = sum(kv) if isinstance(kv, list) else layers * kv
+        # q8_0: 34 bytes per 32 elements
+        p.update(arch=arch, train=train, layers=layers, klen=klen, vlen=vlen,
+                 kv_heads=kv_heads,
+                 kv_per_token=kv_heads * (klen + vlen) * 34 / 32 / 1048576)
+        candidates = [t for t in TIERS if t <= train]
+        if 512 <= train <= TIERS[0] and train not in candidates:
+            candidates.append(train)
+        if not candidates:
+            candidates = [train]
+        candidates = sorted(set(candidates), reverse=True)
+        fitting = [c for c in candidates
+                   if p["weights_mib"] + kv_mib(p, c) <= p["budget_mib"]]
+        p["ctx"] = fitting[0] if fitting else candidates[-1]
+        p["candidates"] = candidates
+        p["fits_budget"] = bool(fitting)
+    except Exception as e:
+        mb = size // 1048576
+        ctx = 32768 if mb <= 4096 else 16384 if mb <= 6144 else 8192 if mb <= 10752 else 4096
+        if re.search(r"qwen3\.5|gemma-?4", os.path.basename(path), re.I):
+            ctx *= 2
+        ctx = min(ctx, 8192)
+        # Assumed KV is FALLBACK_KV_MIB at the nominal context and scales
+        # linearly, so load-time auto-shrink works the same as metadata.
+        p.update(ctx=ctx, fits_budget=None, fallback=str(e),
+                 candidates=[t for t in TIERS if t <= ctx] or [ctx],
+                 kv_per_token=FALLBACK_KV_MIB / (ctx + EXTRA_TOKENS))
+    return p
+
+def kv_mib(p, ctx):
+    return p["kv_per_token"] * (ctx + EXTRA_TOKENS)
+
+def needed_mib(p, ctx):
+    return math.ceil(p["weights_mib"] + kv_mib(p, ctx) + HEADROOM_MIB)
+
+def show_plan(p):
+    print(os.path.basename(p["path"]))
+    print("  file        %.0f MiB" % p["weights_mib"])
+    if p["fallback"]:
+        print("  metadata    unreadable (%s)" % p["fallback"])
+        print("  sizing      old file-size tiers, capped at 8192; "
+              "KV assumed %d MiB" % FALLBACK_KV_MIB)
+    else:
+        print("  arch        %s, %s layers, %s KV heads total, "
+              "key/value %s/%s, trained ctx %s"
+              % (p["arch"], p["layers"], p["kv_heads"], p["klen"],
+                 p["vlen"], p["train"]))
+        print("  KV (q8)     %.4f MiB/token, %.0f MiB at %d+%d tokens"
+              % (p["kv_per_token"], kv_mib(p, p["ctx"]), p["ctx"], EXTRA_TOKENS))
+    print("  budget      %d MiB GPU - %d reserve = %d MiB"
+          % (p["total_mib"], RESERVE_MIB, p["budget_mib"]))
+    print("  total       %.0f MiB%s"
+          % (p["weights_mib"] + kv_mib(p, p["ctx"]),
+             "" if p["fits_budget"] is not False else "  (over budget even at smallest context)"))
+    print("  context     %d (nominal; auto-reduced at load time if actual "
+          "free VRAM is short)" % p["ctx"])
+
+# ---------- Kobold API ----------
+def api_model():
+    """(is_up, model_name_or_None)"""
+    try:
+        with urllib.request.urlopen(URL + "/api/v1/model", timeout=2) as r:
+            data = json.load(r)
+    except Exception:
+        return False, None
+    name = data.get("result") if isinstance(data, dict) else None
+    if not name:
+        try:
+            with urllib.request.urlopen(URL + "/v1/models", timeout=2) as r:
+                name = json.load(r)["data"][0]["id"]
+        except Exception:
+            name = None
+    if name:
+        name = name.split("/", 1)[-1]
+    return True, name
+
+def stop_kobold():
+    pkill = os.environ.get("AI_PKILL_BIN", "pkill")
+    pattern = "koboldcpp.*--port %d" % PORT
+    deadline = time.time() + float(os.environ.get("AI_STOP_TIMEOUT", "15"))
+    subprocess.run([pkill, "-f", pattern], capture_output=True)
+    while time.time() < deadline and api_model()[0]:
+        time.sleep(0.5)
+    if api_model()[0]:
+        subprocess.run([pkill, "-9", "-f", pattern], capture_output=True)
+        time.sleep(1)
+    return not api_model()[0]
+
+def stop_ollama():
+    ollama = os.environ.get("AI_OLLAMA_BIN", "ollama")
+    if not shutil.which(ollama) and not os.path.isfile(ollama):
+        return
+    try:
+        r = subprocess.run([ollama, "ps"], capture_output=True, text=True, timeout=10)
+        for line in r.stdout.splitlines()[1:]:
+            if line.split():
+                subprocess.run([ollama, "stop", line.split()[0]],
+                               capture_output=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+def log_errors():
+    try:
+        lines = open(LOG, errors="replace").read().splitlines()
+    except OSError:
+        return ["(no log at %s)" % LOG]
+    bad = [l for l in lines if re.search(
+        r"error|failed|out of memory|CUDA|abort|exception", l, re.I)]
+    return (bad[-15:] if bad else lines[-10:])
+
+# ---------- main ----------
+def main(argv):
+    if argv[:1] == ["--list-json"]:
+        rows = []
+        for path, copies in deduped():
+            p = plan(path)
+            rows.append({"rel": rel(path), "name": os.path.basename(path),
+                         "copies": copies, "size_bytes": p["size_bytes"],
+                         "ctx": p["ctx"], "arch": p["arch"],
+                         "fallback": p["fallback"]})
+        print(json.dumps(rows))
+        return 0
+
+    mode = "load"
+    if argv[:1] in (["--ctx"], ["--plan"]):
+        mode = argv.pop(0)[2:]
+    want = argv[0] if argv else None
+    if not want:
+        try:
+            want = open(STATE).read().strip()
+        except OSError:
+            want = ""
+    if not want:
+        sys.exit("No model picked yet — run ai-model first.")
+    path = resolve(want)
+    p = plan(path)
+    if mode == "ctx":
+        print(p["ctx"])
+        return 0
+    if mode == "plan":
+        show_plan(p)
+        return 0
+
+    ctx = p["ctx"]
+    explicit = len(argv) > 1
+    if explicit:
+        try:
+            ctx = int(argv[1])
+            if ctx <= 0:
+                raise ValueError
+        except ValueError:
+            sys.exit("Context must be a positive number: %s" % argv[1])
+        if p["train"] and ctx > p["train"]:
+            print("Warning: %d is above this model's trained context %d."
+                  % (ctx, p["train"]))
+    base = os.path.basename(path)
+    want_name = base[:-5] if base.lower().endswith(".gguf") else base
+
+    up, running = api_model()
+    if up:
+        if not running:
+            print("KoboldCpp already up (couldn't read which model).")
+            return 0
+        if running == want_name:
+            print("KoboldCpp already up with %s." % base)
+            return 0
+        if not sys.stdin.isatty():
+            print("KoboldCpp already up with %s — run ai-stop first, "
+                  "then ai-load." % running)
+            return 1
+        print("KoboldCpp is running %s." % running)
+        try:
+            ans = input("Stop it and load %s instead? [y/N] " % base)
+        except EOFError:
+            ans = ""
+        if ans.strip().lower() != "y":
+            print("Keeping %s. Run ai-stop first if you change your mind." % running)
+            return 1
+        if not stop_kobold():
+            print("KoboldCpp didn't stop — run ai-stop and try again.")
+            return 1
+        print("Stopped %s." % running)
+
+    stop_ollama()
+    needed = needed_mib(p, ctx)
+    free = gpu_mib("free")
+    if free is None:
+        print("Note: nvidia-smi unavailable, skipping VRAM preflight.")
+    elif free < needed:
+        if not explicit:
+            options = [c for c in p["candidates"] if c <= ctx]
+            fitting = [c for c in options if needed_mib(p, c) <= free]
+            if fitting:
+                print("Context reduced from %d to %d because only %d MiB "
+                      "VRAM was free." % (ctx, fitting[0], free))
+                ctx = fitting[0]
+                needed = needed_mib(p, ctx)
+            else:
+                # Report the smallest sensible context, not the nominal.
+                ctx = options[-1] if options else ctx
+                needed = needed_mib(p, ctx)
+                print("Not enough free VRAM for %s even at the smallest "
+                      "context %d: need ~%d MiB, only %d MiB free."
+                      % (base, ctx, needed, free))
+        if free < needed:
+            if explicit:
+                print("Not enough free VRAM for %s at %d context: need "
+                      "~%d MiB, only %d MiB free." % (base, ctx, needed, free))
+            apps = compute_apps()
+            if apps:
+                print("GPU processes:")
+                for pid, name, used in apps[:5]:
+                    print("  %6d MiB  pid %d  %s" % (used, pid, name))
+            print("Close what's hogging it, then try again. Nothing launched.")
+            return 1
+
+    print("Loading %s at %d context (q8 KV)..." % (base, ctx))
+    with open(LOG, "wb") as log:
+        proc = subprocess.Popen(
+            [KOBOLD, "--model", path, "--port", str(PORT),
+             "--contextsize", str(ctx), "--gpulayers", "999",
+             "--usecuda", "--quantkv", "1"],
+            stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+            start_new_session=True)
+    timeout = float(os.environ.get("AI_LOAD_TIMEOUT", "180"))
+    start = time.time()
+    while True:
+        rc = proc.poll()
+        if rc is not None:
+            how = ("killed by signal %d" % -rc) if rc < 0 else ("exit %d" % rc)
+            print("\nKobold died during load (%s). From %s:" % (how, LOG))
+            for line in log_errors():
+                print("  " + line)
+            return 1
+        up, running = api_model()
+        if up:
+            if running and running != want_name:
+                print("\nKobold answered, but reports %s, not %s."
+                      % (running, want_name))
+                return 1
+            print("\nKobold up: %s (%d ctx)." % (base, ctx))
+            return 0
+        elapsed = time.time() - start
+        if elapsed > timeout:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            print("\nKobold didn't come up in %.0fs — stopped it. "
+                  "From %s:" % (timeout, LOG))
+            for line in log_errors():
+                print("  " + line)
+            return 1
+        if sys.stdout.isatty():
+            print("\rKobold loading... %ds elapsed" % elapsed,
+                  end="", flush=True)
+        time.sleep(float(os.environ.get("AI_LOAD_POLL", "1")))
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

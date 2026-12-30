@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+set -euo pipefail
+. "$HOME/.local/lib/aibuild/common.sh"
+ai_init; prov_setup

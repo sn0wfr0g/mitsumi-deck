@@ -1,0 +1,8 @@
+#!/bin/bash
+if podman ps --format '{{.Names}}' | grep -q '^kokoro-tts$'; then
+  podman stop kokoro-tts
+  echo "Kokoro TTS: stopped"
+else
+  podman start kokoro-tts
+  echo "Kokoro TTS: started on 127.0.0.1:8880"
+fi
