@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+# ai-model — pick the active GGUF model for KoboldCpp.
+# Writes the choice to ~/.config/ai-model/current; ai-load reads it.
+# Text models only (top level + rp/ llm/ etc, image folders excluded),
+# hardlink copies listed once, with the context ai-load will actually use.
+# All metadata/sizing logic lives in ai-load (--list-json).
+import json, os, subprocess, sys
+
+STATE = os.environ.get("AI_STATE_FILE",
+                       os.path.expanduser("~/.config/ai-model/current"))
+
+def ai_load_bin():
+    if os.environ.get("AI_LOAD_BIN"):
+        return os.environ["AI_LOAD_BIN"]
+    beside = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ai-load")
+    return beside if os.path.isfile(beside) else "ai-load"
+
+def main():
+    r = subprocess.run([ai_load_bin(), "--list-json"],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.exit("ai-load --list-json failed:\n" + (r.stderr or r.stdout))
+    models = json.loads(r.stdout)
+    if not models:
+        sys.exit("No text .gguf models found.")
+    try:
+        current = open(STATE).read().strip()
+    except OSError:
+        current = ""
+    # A bare name in the state file only marks a model if it is unambiguous.
+    bare = [m for m in models if m["name"] == current]
+    def is_current(m):
+        return current in m["copies"] or (len(bare) == 1 and bare[0] is m)
+
+    print("\n=== pick a model (%d) ===" % len(models))
+    for i, m in enumerate(models, 1):
+        print("%2d) %5d ctx  %5.2f GiB  %s%s"
+              % (i, m["ctx"], m["size_bytes"] / 1024**3, m["rel"],
+                 "  <-- current" if is_current(m) else ""))
+    print(" 0) cancel")
+    try:
+        choice = input("Pick: ").strip()
+    except EOFError:
+        choice = ""
+    if choice in ("", "0"):
+        print("Cancelled.")
+        return 0
+    if not choice.isdigit() or not 1 <= int(choice) <= len(models):
+        print("Not a valid number.")
+        return 1
+    pick = models[int(choice) - 1]
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    with open(STATE, "w") as f:
+        f.write(pick["rel"] + "\n")
+    print("Active model: %s" % pick["rel"])
+    print("Load context: %d" % pick["ctx"])
+    print("Run ai-load to load it, or ai-nike for the full stack.")
+    return 0
+
+if __name__ == "__main__":
+    sys.exit(main())

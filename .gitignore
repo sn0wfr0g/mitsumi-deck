@@ -1,0 +1,26 @@
+# Personal content is NEVER committed to this repo.
+# Stories, saved prompts, characters, tags, and runtime state live
+# on the local machine only (~/ai/...) and are intentionally absent
+# here. Anyone forking this gets code and docs, not content.
+tags.json
+**/tags.json
+stories/
+**/stories/
+prompts/
+**/prompts/
+characters/
+**/characters/
+bedtime/
+**/bedtime/
+state.json
+**/state.json
+library-state.json
+.trash/
+**/.trash/
+*.transcript.txt
+
+# Build artifacts
+*.tar.gz
+*.tar.gz.old
+__pycache__/
+*.pyc
