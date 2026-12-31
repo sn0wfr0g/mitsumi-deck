@@ -253,6 +253,51 @@ class DispatchTests(unittest.TestCase):
                                  ["ai-load", "ai-menu", "ai_kbd.py"])
 
 
+class PasteCascadeTests(unittest.TestCase):
+    """Dec 30 2026: paste leftovers ("?" lines) redrew the deck over
+    and over. Simulated paste over a real pipe."""
+
+    def setUp(self):
+        plain_style()
+
+    def pipe_reader(self, data):
+        read_fd, write_fd = os.pipe()
+        os.write(write_fd, data)
+        os.close(write_fd)
+        self.addCleanup(os.close, read_fd)
+        return mod._PasteLineReader(read_fd)
+
+    def test_ask_drains_paste_leftovers(self):
+        reader = self.pipe_reader(b"?\n?\n?\n0\n")
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(mod.ask("> ", reader=reader), "?")
+            # Leftovers drained: next prompt sees EOF, not "?" again.
+            with self.assertRaises(mod.Quit):
+                mod.ask("> ", reader=reader)
+
+    def test_ask_bracketed_paste_markers_stripped(self):
+        reader = self.pipe_reader(b"\x1b[200~3\x1b[201~\n")
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(mod.ask("> ", reader=reader), "3")
+
+    def test_invalid_paste_shows_question_mark_once(self):
+        old = mod._STDIN_READER
+        mod._STDIN_READER = self.pipe_reader(b"?\n?\n?\n?\n")
+        try:
+            with mock.patch.object(mod, "probe_all",
+                                   return_value=DOWN), \
+                 mock.patch.object(mod, "get_models",
+                                   return_value=[]):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = mod.main(["--plain"])
+        finally:
+            mod._STDIN_READER = old
+        self.assertEqual(rc, 0)
+        # One invalid answer -> one "?", not one per pasted line.
+        self.assertEqual(buf.getvalue().count("> ?"), 1)
+
+
 class MainLoopTests(unittest.TestCase):
     def setUp(self):
         plain_style()

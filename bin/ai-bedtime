@@ -2073,6 +2073,30 @@ def save_preferences(data):
         pass  # preferences must never kill a story
 
 
+VOICE_MODES = ("auto", "manual")
+
+
+def normalize_voices_mode(value):
+    value = str(value or "").strip().lower()
+    if value in ("manual", "manual-only", "manual_only"):
+        return "manual"
+    return "auto"
+
+
+def preferred_voices_mode():
+    """Persisted global default: auto-assign, or manual-only
+    (narrator reads everyone Jimi hasn't assigned himself)."""
+    return normalize_voices_mode(load_preferences().get("voices_mode"))
+
+
+def save_voices_mode(mode):
+    mode = normalize_voices_mode(mode)
+    prefs = load_preferences()
+    prefs["voices_mode"] = mode
+    save_preferences(prefs)
+    return mode
+
+
 class Controls:
     """Shared, lock-guarded playback settings. Terminal, phone, producer,
     and player all read the same object; every feature can fail or change
@@ -2080,7 +2104,8 @@ class Controls:
 
     def __init__(self, minutes, narrator="mitsumi", voice=None, speed=0.92,
                  volume=1.0, ambience="off", voices_enabled=True,
-                 ambience_file=None, chapter_minutes=20.0):
+                 voices_mode=None, ambience_file=None,
+                 chapter_minutes=20.0):
         self.lock = threading.RLock()
         self.started = time.monotonic()
         self.total = max(1.0, minutes * 60.0)
@@ -2093,6 +2118,9 @@ class Controls:
         self.volume = min(1.0, max(0.0, float(volume)))
         self.ambience = ambience if ambience in AMBIENCES else "off"
         self.voices_enabled = bool(voices_enabled)
+        self.voices_mode = normalize_voices_mode(
+            voices_mode if voices_mode is not None
+            else preferred_voices_mode())
         self.ambience_file = ambience_file
         self.paused = False
         self.pause_started = None
@@ -2198,6 +2226,7 @@ class Controls:
                 "volume": round(self.volume, 2),
                 "ambience": self.ambience,
                 "voices_enabled": self.voices_enabled,
+                "voices_mode": self.voices_mode,
                 "chapter_minutes": self.chapter_minutes,
             }
 
@@ -2211,6 +2240,7 @@ class Controls:
                 "volume": self.volume,
                 "ambience": self.ambience,
                 "voices_enabled": self.voices_enabled,
+                "voices_mode": self.voices_mode,
                 "speed": self.base_speed,
                 "chapter_minutes": self.chapter_minutes,
             })
@@ -2642,24 +2672,59 @@ class Story:
         return [(name, self.character_gender(name))
                 for name in self.character_names()]
 
+    def _voice_locks(self):
+        locks = self.state.get("voice_locks") or []
+        if isinstance(locks, dict):
+            locks = list(locks)
+        return {str(n).lower() for n in locks if str(n).strip()}
+
+    def voice_locked(self, name):
+        with self.lock:
+            return str(name or "").lower() in self._voice_locks()
+
+    def voices_mode(self):
+        with self.lock:
+            mode = self.state.get("voices_mode")
+        return normalize_voices_mode(
+            mode if mode is not None else preferred_voices_mode())
+
+    def set_voices_mode(self, mode):
+        mode = normalize_voices_mode(mode)
+        with self.lock:
+            self.state["voices_mode"] = mode
+            self.save_state()
+        save_voices_mode(mode)   # persisted preference for new stories
+        return mode
+
     def voice_for(self, speaker, narrator_voice, gender=None):
         """Stable character -> Kokoro voice, persisted in state.
 
-        First assignment rolls a random unused voice, gender-matched
-        when the character's gender is known (explicit, stored,
-        bible/pronoun-inferred, or common-name): female characters
-        start on a female voice, male on a male voice. Unknown
-        gender rolls from the whole pool. Once assigned it never
-        changes on its own."""
+        A manual /voice assignment LOCKS the character: auto logic,
+        gender correction, and rerolls never override it (the stored
+        value "narrator" means the narrator reads them). In
+        manual-only mode, anyone not manually assigned is read by
+        the narrator -- no auto roll at all. In auto mode, first
+        assignment rolls a random unused voice, gender-matched when
+        gender is known; a wrong-gender auto roll is corrected once
+        gender is known. Locked voices are exempt from correction."""
         name = " ".join(str(speaker).split())[:60]
         if not name:
             return narrator_voice
         with self.lock:
             voices = self.state.setdefault("voices", {})
+            locked = name.lower() in self._voice_locks()
             if gender not in ("female", "male"):
                 gender = self.character_gender(name)
             for known, voice in list(voices.items()):
                 if known.lower() == name.lower():
+                    if locked:
+                        return narrator_voice if \
+                            str(voice).lower() == "narrator" \
+                            else resolve_voice(voice)
+                    if self.voices_mode() == "manual":
+                        # An old auto roll must not speak in
+                        # manual-only mode; narrator reads them.
+                        return narrator_voice
                     # A voice rolled while gender was unknown (or
                     # mis-inferred) gets corrected once gender is
                     # known, instead of sticking wrong forever.
@@ -2668,6 +2733,8 @@ class Story:
                         del voices[known]
                         break
                     return resolve_voice(voice)
+            if self.voices_mode() == "manual":
+                return narrator_voice
             if gender in ("female", "male"):
                 genders = self.state.setdefault("genders", {})
                 if isinstance(genders, dict):
@@ -2711,11 +2778,23 @@ class Story:
                 existing = next(
                     (v for k, v in voices.items()
                      if k.lower() == name.lower()), None)
-                if voice:
+                if name.lower() in self._voice_locks() and existing:
+                    # Manual lock wins over cast spec and reroll alike.
+                    assigned[name] = narrator_voice if \
+                        str(existing).lower() == "narrator" else existing
+                elif voice:
+                    # An exact voice in the cast spec is a manual
+                    # choice: lock it like /voice does.
                     voices[name] = resolve_voice_name(voice) or voice
+                    locks = [n for n in self.state.get("voice_locks")
+                             or [] if str(n).lower() != name.lower()]
+                    locks.append(name)
+                    self.state["voice_locks"] = locks
                     assigned[name] = voices[name]
                 elif existing and not reroll:
-                    assigned[name] = existing
+                    assigned[name] = existing \
+                        if self.voices_mode() == "auto" \
+                        else narrator_voice
                 else:
                     if reroll:
                         for known in [k for k in voices
@@ -2815,15 +2894,32 @@ class Story:
             return None
 
     def set_character_voice(self, name, voice):
+        """Manual assignment. Locks the character so auto logic,
+        gender correction, and rerolls never change it again.
+        voice="auto" unlocks (back to auto/manual-mode rules);
+        voice="narrator" locks them to the narrator's voice."""
         name = " ".join(str(name or "").split())[:60]
         if not name:
             raise BedtimeError("character name is empty")
+        want = str(voice or "").strip()
         with self.lock:
             voices = self.state.setdefault("voices", {})
+            locks = [n for n in self.state.get("voice_locks") or []
+                     if str(n).lower() != name.lower()]
             for known in list(voices):
                 if known.lower() == name.lower() and known != name:
                     del voices[known]
-            voices[name] = resolve_voice_name(voice) or str(voice)
+            if want.lower() == "auto":
+                for known in list(voices):
+                    if known.lower() == name.lower():
+                        del voices[known]
+                self.state["voice_locks"] = locks
+                self.save_state()
+                return "auto"
+            voices[name] = "narrator" if want.lower() == "narrator" \
+                else resolve_voice_name(want) or want
+            locks.append(name)
+            self.state["voice_locks"] = locks
             self.save_state()
             return voices[name]
 
@@ -3398,8 +3494,36 @@ def format_choices(choices):
     return "\n".join(lines)
 
 
-def build_choice_prompt(story, count=None):
-    """Separate choice-generation prompt from story state."""
+def _choice_context(story):
+    """Everything a choice is allowed to reference by name."""
+    parts = [story.text[-6000:], story.bible_text(),
+             str(story.state.get("seed") or ""),
+             getattr(story, "custom_prompt", "") or "",
+             story.tags or "", " ".join(story.character_names())]
+    return "\n".join(x for x in parts if x)
+
+
+def stray_proper_nouns(choices, context):
+    """Capitalized names in choices that never appear in context.
+
+    First word of a choice is skipped (sentence case), as is "I".
+    Returns {choice_index: [stray, ...]} for offending choices."""
+    known = {w.lower() for w in re.findall(r"[A-Za-z][A-Za-z'’-]*",
+                                           context or "")}
+    strays = {}
+    for i, choice in enumerate(choices or []):
+        words = re.findall(r"[A-Za-z][A-Za-z'’-]*",
+                           choice.get("text", ""))
+        bad = [w for w in words[1:]
+               if w[:1].isupper() and w != "I"
+               and w.lower() not in known]
+        if bad:
+            strays[i] = bad
+    return strays
+
+
+def build_choice_prompt(story, count=None, retry_note=""):
+    """Choice prompt grounded in THIS scene, not free association."""
     adv = adventure_state(story)
     count = max(3, min(5, int(count or adv["choice_count"])))
     if adv["mode"] == "drift":
@@ -3409,19 +3533,45 @@ def build_choice_prompt(story, count=None):
                 ", range: " + axis["range"] if axis.get("range") else "")
             for name, axis in sorted(adv["axes"].items())
             if axis.get("on", True) and axis.get("weight", 0) > 0]
+    wild = any(name in ("lore", "chaotic", "chaos", "weird")
+               and axis.get("on", True) and axis.get("weight", 0) >= 2
+               for name, axis in adv["axes"].items())
     isolated = adv.get("isolated")
     parts = [
-        "You generate steering choices for an ongoing adult story. "
-        "Output ONLY %d numbered choices, one per line, exactly like:\n"
-        "1. Follow her into the greenhouse [curious · tense · flirty]\n"
-        "Each choice differs in kind, not just wording: one safe, one "
-        "bold, one sideways/weird, one character-driven. Tag each "
-        "choice with 2-3 short axis words in brackets. Mark the one "
-        "you would pick with the tag storyteller." % count,
+        "You generate the next-action choices at a decision point in "
+        "an ongoing adult story. Output ONLY %d numbered choices, one "
+        "per line, each ending with 2-3 short bracketed tag words. "
+        "Mark the one you would pick with the tag storyteller." % count,
+        "GROUNDING RULES (these override variety):\n"
+        "- Every choice is a plausible next action for the POV "
+        "character in THIS scene, in the next few minutes of story "
+        "time, continuing directly from the last passage below.\n"
+        "- Use only people, places, and objects already named or "
+        "present in the scene, bible, or cast below. Name them.\n"
+        "- Do NOT invent new characters, locations, props, animals, "
+        "vehicles, or backstory. No sudden arrivals, no scene change, "
+        "no time skip.%s\n"
+        "- If a choice could fit any story, it is wrong; rewrite it "
+        "with this scene's specifics.\n"
+        "- Vary the choices by direction, alignment, and intensity "
+        "WITHIN the scene: e.g. press the current thread, defuse or "
+        "soften it, escalate it, turn attention to another person "
+        "already present, or act on an object already in reach."
+        % ("\n- Exception: the listener weighted lore/chaotic, so "
+           "ONE choice may introduce a new element." if wild else ""),
         "Choice axes to draw from: %s." % (", ".join(axes) or "direction"),
         "Heat level set by the listener: %s. Choices stay at that "
         "level." % adv["heat"],
     ]
+    if retry_note:
+        parts.append(retry_note)
+    cast = story.character_names()
+    if cast:
+        parts.append("Known cast (only these people exist): %s"
+                     % ", ".join(cast))
+    custom = getattr(story, "custom_prompt", "") or ""
+    if custom:
+        parts.append("Story setup (cast/setting/purpose): %s" % custom)
     if story.tags:
         parts.append("Current steering tags: %s" % story.tags)
     if isolated:
@@ -3436,40 +3586,64 @@ def build_choice_prompt(story, count=None):
                 sorted(sheet["fields"].items())))
     log = adv.get("choice_log") or []
     if log:
-        parts.append("Recent choices taken: %s" % "; ".join(
-            str(e.get("text", "")) for e in log[-5:]))
+        parts.append("Choices already taken (do not repeat them): %s"
+                     % "; ".join(str(e.get("text", ""))
+                                 for e in log[-5:]))
     bible = story.bible_text()
     if bible:
         parts.append("Story bible:\n" + bible)
-    parts.append("Story so far:\n" + story.text[-4000:])
-    parts.append("The %d choices:" % count)
+    tail = story.text[-3500:]
+    if tail:
+        parts.append("LAST PASSAGE (the scene you are continuing; "
+                     "choices pick up from its final moment):\n"
+                     + tail)
+    parts.append("The %d grounded choices:" % count)
     return "\n\n".join(parts)
 
 
 def generate_choices(story, context=None):
-    """One choice-generation model call; parse or fall back."""
-    adv = adventure_state(story)
-    payload = {
-        "prompt": build_choice_prompt(story),
-        "max_length": 400,
-        "temperature": 0.95,
-        "top_p": 0.94,
-        "top_k": 60,
-        "sampler_seed": random.randrange(1, 2 ** 31 - 1),
-        "stop_sequence": ["\nUser:", "\nHuman:", "\nAssistant:"],
-        "trim_stop": True,
-    }
-    if context:
-        payload["max_context_length"] = context
-    data = http_json("POST", KOBOLD_URL + "/api/v1/generate", payload,
-                     timeout=float(os.environ.get(
-                         "AI_BEDTIME_GENERATE_TIMEOUT", "300")))
-    try:
-        raw = data["results"][0]["text"]
-    except (KeyError, IndexError, TypeError):
-        raw = ""
-    return parse_choices(raw, adv["choice_count"])
+    """Choice model call(s): parse, noun-check, regenerate once.
 
+    Choices naming people/places absent from the story context are
+    the random/chaotic failure mode; one retry with the strays named,
+    then keep whichever attempt strayed least."""
+    adv = adventure_state(story)
+    known = _choice_context(story)
+    best, best_strays = None, None
+    note = ""
+    for _attempt in range(2):
+        payload = {
+            "prompt": build_choice_prompt(story, retry_note=note),
+            "max_length": 400,
+            "temperature": 0.7,
+            "top_p": 0.9,
+            "top_k": 40,
+            "sampler_seed": random.randrange(1, 2 ** 31 - 1),
+            "stop_sequence": ["\nUser:", "\nHuman:", "\nAssistant:"],
+            "trim_stop": True,
+        }
+        if context:
+            payload["max_context_length"] = context
+        data = http_json("POST", KOBOLD_URL + "/api/v1/generate",
+                         payload,
+                         timeout=float(os.environ.get(
+                             "AI_BEDTIME_GENERATE_TIMEOUT", "300")))
+        try:
+            raw = data["results"][0]["text"]
+        except (KeyError, IndexError, TypeError):
+            raw = ""
+        choices = parse_choices(raw, adv["choice_count"])
+        strays = stray_proper_nouns(choices, known)
+        if best is None or len(strays) < len(best_strays):
+            best, best_strays = choices, strays
+        if not strays:
+            break
+        names = sorted({n for bad in strays.values() for n in bad})
+        note = ("Your last attempt invented names not in this story "
+                "(%s). Do not use them or any other new names; only "
+                "people/places/objects from the scene below."
+                % ", ".join(names))
+    return best
 
 def present_choices(story, choices, now=None):
     """Store the pending decision so resume lands exactly here.
@@ -5933,27 +6107,57 @@ def tag_input_loop(story, stop, stream, controls=None, reader=None):
             status("forked to %s (draft, up to what you've heard). "
                    "This run keeps playing the original; resume the "
                    "fork from the Library to steer it." % fork.dir)
-        elif line == "/voices":
+        elif line == "/voices" or line.startswith("/voices "):
+            rest = line[7:].strip().lower()
+            if rest.startswith("mode"):
+                want = rest[4:].strip()
+                if want in ("auto", "manual", "manual-only"):
+                    mode = story.set_voices_mode(want)
+                    if controls is not None:
+                        with controls.lock:
+                            controls.voices_mode = mode
+                    status("voices mode: %s%s" % (
+                        mode,
+                        " (narrator reads everyone not manually "
+                        "assigned)" if mode == "manual" else
+                        " (auto-assign; manual locks still win)"))
+                else:
+                    status("voices mode: %s "
+                           "(/voices mode auto|manual)"
+                           % story.voices_mode())
+                continue
             names = story.character_names()
-            status("characters: %s" % ("; ".join(
-                "%s = %s" % (n, story.character_voice(n) or "auto")
-                for n in names) or "(none known yet)"))
+            status("voices mode: %s; characters: %s" % (
+                story.voices_mode(),
+                "; ".join(
+                    "%s = %s%s" % (
+                        n, story.character_voice(n) or "auto",
+                        " (locked)" if story.voice_locked(n) else "")
+                    for n in names) or "(none known yet)"))
             blends = saved_blends()
             if blends:
                 status("saved blends: %s" % "; ".join(
                     "%s = %s" % item
                     for item in sorted(blends.items())))
-            status("assign with /voice <name> <voice-id>, e.g. "
-                   "/voice Mara af_bella")
+            status("assign+lock with /voice <name> <voice-id>, "
+                   "/voice <name> narrator, unlock with "
+                   "/voice <name> auto; /voices mode auto|manual")
         elif line.startswith("/voice "):
             parts = line[7:].rsplit(None, 1)
             if len(parts) != 2:
-                status("usage: /voice <name> <voice-id>")
+                status("usage: /voice <name> <voice-id>|narrator|auto")
                 continue
             name, voice = parts
-            story.set_character_voice(name, voice)
-            status("%s now speaks with %s (applies to dialogue "
-                   "synthesized from here on)." % (name, voice))
+            resolved = story.set_character_voice(name, voice)
+            if resolved == "auto":
+                status("%s unlocked; back to %s rules."
+                       % (name, story.voices_mode()))
+            elif resolved == "narrator":
+                status("%s locked to the narrator's voice." % name)
+            else:
+                status("%s now speaks with %s (locked; applies to "
+                       "dialogue synthesized from here on)."
+                       % (name, resolved))
         elif line == "/chapters":
             chapters = story.chapters()
             status("chapters: %s" % ("; ".join(
@@ -5968,7 +6172,7 @@ def tag_input_loop(story, stop, stream, controls=None, reader=None):
                    "/field shows, /field - clears. A ##FIELD## "
                    "paste works too. Plus /fix <correction> "
                    "/fixes /unfix /clear /pause /resume /rewind "
-                   "/fork /voices /voice <character> <voice-id> "
+                   "/fork /voices [mode auto|manual] " "/voice <character> <voice-id>|narrator|auto (manual locks) "
                    "/chapters /save /draft; Ctrl-C stops. "
                    "Adventure: /mode bedtime|adventure|drift "
                    "/choices [preset|axis=value] /heat <level> "
@@ -6564,10 +6768,12 @@ def phone_status(story, controls):
     data["narrators"] = [[k, v[1]] for k, v in NARRATORS.items()] + \
         [[blend, "Blend: %s" % name] for name, blend in blends] + \
         [[v, voice_label(v, meta)] for v in all_voices]
-    data["characters"] = [[name, story.character_voice(name) or ""]
+    data["characters"] = [[name, story.character_voice(name) or "",
+                           story.voice_locked(name)]
                           for name in story.character_names()]
-    data["voice_options"] = [blend for _name, blend in blends] + \
-        all_voices
+    data["voices_mode"] = story.voices_mode()
+    data["voice_options"] = ["narrator", "auto"] + \
+        [blend for _name, blend in blends] + all_voices
     data["chapters"] = story.chapters()
     data["adventure"] = phone_adventure_status(story)
     return data
@@ -8430,11 +8636,13 @@ def _menu_character_voices(ui, ask, say, path):
             gender = story.character_gender(name)
             say(ui.item(number, name,
                         (story.character_voice(name) or "auto")
+                        + (" (locked)" if story.voice_locked(name)
+                           else "")
                         + (" (%s)" % gender if gender else "")))
         say(ui.item(len(names) + 1, "Add characters",
                     "Mara:f, Jon:m, Vex -- auto-assigned"))
         say("  [a] Auto-assign all (gender-matched)    "
-            "[r] Re-roll all    [b] Back    [q] Quit")
+            "[r] Re-roll unlocked    [b] Back    [q] Quit")
         say("")
         raw = _menu_ask(ask, "  Choice: ").lower()
         if raw in ("q", "quit"):
@@ -8474,7 +8682,7 @@ def _menu_character_voices(ui, ask, say, path):
             current=story.character_voice(name))
         if voice:
             story.set_character_voice(name, voice)
-            say("  %s now speaks with %s." % (name, voice))
+            say("  %s now speaks with %s (locked)." % (name, voice))
 
 
 def _menu_settings(ui, ask, say):
@@ -8897,6 +9105,7 @@ def main(argv=None):
         ambience=args.ambience or prefs.get("ambience") or "off",
         voices_enabled=not args.no_character_voices
         and prefs.get("voices_enabled", True),
+        voices_mode=prefs.get("voices_mode"),
         ambience_file=args.ambience_file,
         chapter_minutes=args.chapter_minutes
         if args.chapter_minutes is not None

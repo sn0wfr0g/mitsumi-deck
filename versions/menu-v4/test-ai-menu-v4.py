@@ -298,6 +298,57 @@ class PasteCascadeTests(unittest.TestCase):
         self.assertEqual(buf.getvalue().count("> ?"), 1)
 
 
+class KeyboardInterruptTests(unittest.TestCase):
+    """Dec 31 2026: Ctrl-C at [Enter] back to menu dumped a traceback
+    out of the paste reader's select(). Ctrl-C anywhere = clean quit."""
+
+    def setUp(self):
+        plain_style()
+
+    def test_ask_reader_interrupt_becomes_quit(self):
+        class Boom:
+            def readline(self):
+                raise KeyboardInterrupt
+        with redirect_stdout(io.StringIO()):
+            with self.assertRaises(mod.Quit):
+                mod.ask("> ", reader=Boom())
+
+    def test_ask_drain_interrupt_becomes_quit(self):
+        class Boom:
+            def readline(self):
+                return "3\n"
+            def drain_lines(self):
+                raise KeyboardInterrupt
+        with redirect_stdout(io.StringIO()):
+            with self.assertRaises(mod.Quit):
+                mod.ask("> ", reader=Boom())
+
+    def test_pause_interrupt_is_quit(self):
+        with mock.patch.object(
+                mod, "ask",
+                side_effect=mod.Quit):
+            with self.assertRaises(mod.Quit):
+                mod.pause()
+
+    def test_main_interrupt_at_prompt_exits_clean(self):
+        with mock.patch.object(mod, "probe_all", return_value=DOWN), \
+             mock.patch.object(mod, "get_models", return_value=[]), \
+             mock.patch.object(mod, "ask",
+                               side_effect=KeyboardInterrupt):
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(mod.main(["--plain"]), 0)
+
+    def test_main_interrupt_in_dispatch_exits_clean(self):
+        answers = iter(["1"])
+        with mock.patch.object(mod, "probe_all", return_value=DOWN), \
+             mock.patch.object(mod, "get_models", return_value=[]), \
+             mock.patch.object(mod, "ask", lambda p: next(answers)), \
+             mock.patch.object(mod, "dispatch",
+                               side_effect=KeyboardInterrupt):
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(mod.main(["--plain"]), 0)
+
+
 class MainLoopTests(unittest.TestCase):
     def setUp(self):
         plain_style()

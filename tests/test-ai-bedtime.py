@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -3148,6 +3149,127 @@ class VoiceAttributionTests(unittest.TestCase):
         self.assertEqual(args.cast, "Mara:f, Jon:m")
 
 
+class VoiceLockTests(unittest.TestCase):
+    """Dec 31 2026: voices Jimi selected kept changing. Manual
+    assignment locks; manual-only mode = narrator reads everyone
+    not manually assigned."""
+
+    def make_story(self, td, seed="seed"):
+        story = bed.Story(Path(td) / "s",
+                          {"seed": seed, "spoken_chars": 0}, "")
+        story.dir.mkdir(parents=True)
+        story.story_path.touch()
+        story.save_state()
+        return story
+
+    def test_manual_assignment_locks_against_gender_correction(self):
+        with tempfile.TemporaryDirectory() as td:
+            story = self.make_story(td)
+            # Deliberately "wrong" gender voice, chosen by hand.
+            story.set_character_voice("Yuna", "am_fenrir")
+            self.assertTrue(story.voice_locked("Yuna"))
+            story.text = ("Yuna smiled. She brushed her hair back; "
+                          "her laugh, her eyes, she was happy and "
+                          "she knew it.")
+            self.assertEqual(story.voice_for("Yuna", "af_heart"),
+                             "am_fenrir")
+            again = bed.load_story(story.dir)
+            self.assertTrue(again.voice_locked("yuna"))
+            self.assertEqual(again.voice_for("Yuna", "af_heart"),
+                             "am_fenrir")
+
+    def test_lock_survives_reroll_and_cast_spec(self):
+        with tempfile.TemporaryDirectory() as td:
+            story = self.make_story(td)
+            story.set_character_voice("Mara", "af_bella")
+            story.state.setdefault("bible", {})["characters"] = [
+                "Mara - night clerk", "Jon - driver"]
+            rerolled = story.auto_assign_voices("af_heart",
+                                                reroll=True)
+            self.assertEqual(rerolled["Mara"], "af_bella")
+            cast = story.assign_cast(
+                bed.parse_cast("Mara:bm_george"), "af_heart")
+            self.assertEqual(cast["Mara"], "af_bella")
+
+    def test_narrator_lock_and_auto_unlock(self):
+        with tempfile.TemporaryDirectory() as td:
+            story = self.make_story(td)
+            self.assertEqual(
+                story.set_character_voice("Jon", "narrator"),
+                "narrator")
+            self.assertEqual(story.voice_for("Jon", "af_heart"),
+                             "af_heart")
+            self.assertEqual(
+                story.set_character_voice("Jon", "auto"), "auto")
+            self.assertFalse(story.voice_locked("Jon"))
+            self.assertIsNone(story.character_voice("Jon"))
+            rolled = story.voice_for("Jon", "af_heart", gender="male")
+            self.assertEqual(bed.voice_gender(rolled), "male")
+
+    def test_manual_mode_narrator_reads_unassigned(self):
+        with tempfile.TemporaryDirectory() as td:
+            old_base = bed.BASE_DIR
+            bed.BASE_DIR = Path(td) / "base"
+            try:
+                story = self.make_story(td)
+                auto_voice = story.voice_for(
+                    "Mara", "af_heart", gender="female")
+                self.assertNotEqual(auto_voice, "af_heart")
+                self.assertEqual(story.set_voices_mode("manual"),
+                                 "manual")
+                # Old auto roll no longer speaks; no new rolls.
+                self.assertEqual(story.voice_for("Mara", "af_heart"),
+                                 "af_heart")
+                self.assertEqual(story.voice_for("Jon", "af_heart"),
+                                 "af_heart")
+                self.assertNotIn("Jon", story.state.get("voices")
+                                 or {})
+                # Manual assignment still wins in manual mode.
+                story.set_character_voice("Jon", "bm_george")
+                self.assertEqual(story.voice_for("Jon", "af_heart"),
+                                 "bm_george")
+                # Mode persisted as preference for new stories.
+                self.assertEqual(bed.preferred_voices_mode(),
+                                 "manual")
+                fresh = self.make_story(td + "x")
+                self.assertEqual(fresh.voices_mode(), "manual")
+                self.assertEqual(fresh.voice_for("Vex", "af_heart"),
+                                 "af_heart")
+                story.set_voices_mode("auto")
+                self.assertEqual(story.voice_for("Mara", "af_heart"),
+                                 auto_voice)
+            finally:
+                bed.BASE_DIR = old_base
+
+    def test_live_commands_voices_mode_and_lock(self):
+        with tempfile.TemporaryDirectory() as td:
+            old_base = bed.BASE_DIR
+            bed.BASE_DIR = Path(td) / "base"
+            try:
+                story = self.make_story(td)
+                story.set_character_voice("Mara", "af_bella")
+                lines = io.StringIO(
+                    "/voices\n/voices mode manual\n/voices\n"
+                    "/voice Mara narrator\n/voice Mara auto\n"
+                    "/voices mode auto\n")
+                said = []
+                old_status = bed.status
+                bed.status = said.append
+                try:
+                    bed.tag_input_loop(story, threading.Event(),
+                                       lines)
+                finally:
+                    bed.status = old_status
+                joined = "\n".join(said)
+                self.assertIn("Mara = af_bella (locked)", joined)
+                self.assertIn("voices mode: manual", joined)
+                self.assertIn("locked to the narrator", joined)
+                self.assertIn("Mara unlocked", joined)
+                self.assertEqual(story.voices_mode(), "auto")
+            finally:
+                bed.BASE_DIR = old_base
+
+
 class AdventureTests(unittest.TestCase):
     """Phase 1: adventure loop + character isolate, CLI core."""
 
@@ -3716,6 +3838,95 @@ class PhoneAdventureTests(unittest.TestCase):
             finally:
                 server.shutdown()
                 server.server_close()
+
+
+class ChoiceGroundingTests(unittest.TestCase):
+    """Choices must continue THIS scene, not free-associate."""
+
+    def make_story(self, td):
+        story = bed.Story(
+            Path(td) / "s",
+            {"seed": "Mara keeps the lighthouse", "spoken_chars": 0},
+            "Mara trimmed the lamp while Jon watched the harbor. "
+            "The kettle sang on the stove.")
+        story.dir.mkdir(parents=True)
+        story.story_path.touch()
+        story.state["bible"] = {
+            "characters": ["Mara - keeper", "Jon - ferryman"],
+            "places": ["the lighthouse"],
+            "current_scene": "lamp room at dusk"}
+        story.save_state()
+        bed.set_mode(story, "adventure")
+        return story
+
+    def test_prompt_grounds_in_scene(self):
+        with tempfile.TemporaryDirectory() as td:
+            story = self.make_story(td)
+            bed.present_choices(story, bed.parse_choices(
+                "1. Pour the tea [cozy]\n2. Ask Jon about the tide "
+                "[curious]\n3. Climb to the lamp [bold]\n", 3),
+                now=1000)
+            bed.pick_choice(story, "1", now=1001)
+            prompt = bed.build_choice_prompt(story)
+            self.assertIn("LAST PASSAGE", prompt)
+            self.assertIn("kettle sang on the stove", prompt)
+            self.assertIn("Mara", prompt)
+            self.assertIn("Jon", prompt)
+            self.assertIn("lamp room at dusk", prompt)
+            self.assertIn("Pour the tea", prompt)  # taken, no repeat
+            self.assertIn("Do NOT invent", prompt)
+            self.assertNotIn("greenhouse", prompt)
+
+    def test_stray_proper_nouns(self):
+        choices = bed.parse_choices(
+            "1. Ask Mara about the lamp [cozy]\n"
+            "2. Ride to Zanzibar with Captain Flint [wild]\n"
+            "3. Pour Jon more tea [gentle]\n", 3)
+        strays = bed.stray_proper_nouns(
+            choices, "Mara trimmed the lamp. Jon watched.")
+        self.assertEqual(sorted(strays), [1])
+        self.assertIn("Zanzibar", strays[1])
+
+    def test_generate_regenerates_once_then_keeps_best(self):
+        with tempfile.TemporaryDirectory() as td:
+            story = self.make_story(td)
+            replies = iter([
+                "1. Ask Mara about the lamp [cozy]\n"
+                "2. Sail to Zanzibar [wild]\n"
+                "3. Pour Jon tea [gentle]\n",
+                "1. Ask Mara about the lamp [cozy]\n"
+                "2. Check the harbor light [bold]\n"
+                "3. Pour Jon tea [gentle]\n"])
+            prompts = []
+            def fake_http(method, url, payload, timeout=None):
+                prompts.append(payload["prompt"])
+                self.assertLessEqual(payload["temperature"], 0.7)
+                return {"results": [{"text": next(replies)}]}
+            with unittest.mock.patch.object(bed, "http_json", fake_http):
+                choices = bed.generate_choices(story)
+            self.assertEqual(len(prompts), 2)
+            self.assertIn("Zanzibar", prompts[1])  # stray named
+            self.assertFalse(any("Zanzibar" in c["text"]
+                                 for c in choices))
+
+    def test_generate_keeps_best_if_retry_worse(self):
+        with tempfile.TemporaryDirectory() as td:
+            story = self.make_story(td)
+            replies = iter([
+                "1. Ask Mara about the lamp [cozy]\n"
+                "2. Sail to Zanzibar [wild]\n"
+                "3. Pour Jon tea [gentle]\n",
+                "1. Visit Atlantis with Poseidon [wild]\n"
+                "2. Call Sherlock [odd]\n"
+                "3. Pour Jon tea [gentle]\n"])
+            def fake_http(method, url, payload, timeout=None):
+                return {"results": [{"text": next(replies)}]}
+            with unittest.mock.patch.object(bed, "http_json", fake_http):
+                choices = bed.generate_choices(story)
+            self.assertTrue(any("Zanzibar" in c["text"]
+                                for c in choices))
+            self.assertFalse(any("Atlantis" in c["text"]
+                                 for c in choices))
 
 
 if __name__ == "__main__":
