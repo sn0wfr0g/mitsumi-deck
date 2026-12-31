@@ -3757,7 +3757,7 @@ def apply_adventure_command(story, controls, line):
     line is not one of ours."""
     match = re.match(
         r"^/(mode|choices|heat|isolate|release|dial|align|redefine|"
-        r"savechar|loadchar|pick|fork|ending|endings|novelize)\b"
+        r"savechar|loadchar|pick|fork|ending|endings|novelize|ambience)\b"
         r"\s*(.*)$", str(line or "").strip())
     if not match:
         return None
@@ -3867,6 +3867,18 @@ def apply_adventure_command(story, controls, line):
                 for e in gallery[:10])
         if command == "novelize":
             return "novel exported to %s" % export_novelize(story)
+        if command == "ambience":
+            if controls is None:
+                return "ambience needs a live run"
+            want = rest.lower()
+            if not want:
+                return ("ambience: %s (off/rain/train/city/file)"
+                        % controls.ambience)
+            if want not in AMBIENCES:
+                return "usage: /ambience off|rain|train|city|file"
+            with controls.lock:
+                controls.ambience = want
+            return "ambience: %s" % want
     except (BedtimeError, ValueError) as exc:
         return str(exc)
     return None
@@ -5641,6 +5653,19 @@ def tag_input_loop(story, stop, stream, controls=None):
             kept, ok = story.remove_correction(which)
             status("correction removed; %d left." % len(kept) if ok
                    else "usage: /unfix, /unfix 2, or /unfix all")
+        elif (line == "/ambience" or line.startswith("/ambience ")) \
+                and controls is not None:
+            want = line[9:].strip().lower()
+            if not want:
+                status("ambience: %s (off/rain/train/city/file; "
+                       "/ambience off kills the noise bed)"
+                       % controls.ambience)
+            elif want in AMBIENCES:
+                with controls.lock:
+                    controls.ambience = want
+                status("ambience: %s" % want)
+            else:
+                status("usage: /ambience off|rain|train|city|file")
         elif line == "/pause" and controls is not None:
             controls.set_paused(True)
             status("paused. /resume to continue.")
