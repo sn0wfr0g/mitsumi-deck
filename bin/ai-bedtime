@@ -3277,6 +3277,35 @@ def normalize_heat(value):
     return value if value in HEAT_LEVELS else None
 
 
+def parse_heat_value(value):
+    """##HEAT## / /heat value: a level word or the 0-4 slider number
+    (0 clean, 1 flirty, 2 spicy, 3 extra, 4 filthy; "2/4" works).
+    Returns the level name, or None when it parses as neither."""
+    text = " ".join(str(value or "").strip().lower().split())
+    if not text or text == "-":
+        return None
+    heat = normalize_heat(text)
+    if heat:
+        return heat
+    token = text.split()[0].strip(".,;:()[]")
+    heat = normalize_heat(token)
+    if heat:
+        return heat
+    match = re.fullmatch(r"([0-4])(?:\s*/\s*4)?", token)
+    if match:
+        return HEAT_LEVELS[int(match.group(1))]
+    return None
+
+
+def parse_mode_value(value):
+    """##MODE## value: bedtime/adventure/drift, or None if invalid
+    (normalize_mode's silent bedtime default must never eat a typo
+    in a spec the listener wrote on purpose)."""
+    token = str(value or "").strip().lower().split()
+    token = token[0].strip(".,;:()[]") if token else ""
+    return token if token in ADVENTURE_MODES else None
+
+
 def adventure_state(story):
     """The adventure dict in story state, defaults filled, not saved."""
     with story.lock:
@@ -3320,9 +3349,10 @@ def set_mode(story, mode):
 
 
 def set_heat(story, value):
-    heat = normalize_heat(value)
+    heat = parse_heat_value(value)
     if heat is None:
-        raise BedtimeError("heat is one of: %s" % "/".join(HEAT_LEVELS))
+        raise BedtimeError(
+            "heat is one of: %s (or 0-4)" % "/".join(HEAT_LEVELS))
     with story.lock:
         adv = adventure_state(story)
         adv["heat"] = heat
@@ -3373,9 +3403,11 @@ _WEIGHT_WORDS = {"off": 0, "low": 1, "med": 2, "medium": 2,
 
 
 def parse_choices_command(story, text):
-    """Apply a /choices argument: a preset name, or axis=value pairs
-    (weight word/number, on/off, a heat level for heat=, count=3-5,
-    drift=<seconds>). Returns a status line."""
+    """Apply a /choices argument (also the ##CHOICES## spec field):
+    a preset name and/or axis=value pairs (weight word/number,
+    on/off, heat=<level|0-4>, count=3-5, drift=<seconds>), commas
+    optional. A preset applies first; pairs after it override it.
+    Returns a status line."""
     text = " ".join(str(text or "").split())
     adv = adventure_state(story)
     if not text:
@@ -3388,29 +3420,71 @@ def parse_choices_command(story, text):
                     adv["mode"], adv["heat"], adv["choice_count"],
                     adv["drift_timeout"], axes,
                     ", ".join(sorted(CHOICE_PRESETS))))
-    if "=" not in text:
-        return "choice preset set: %s (heat %s)" % (
-            apply_choice_preset(story, text), adventure_state(story)["heat"])
+    tokens = [t for t in text.replace(",", " ").split()
+              if t.strip(",;")]
+    tokens = [t.strip(",;") for t in tokens]
+    # Validate everything before applying anything, so a typo in a
+    # ##CHOICES## spec field changes nothing instead of half-applying.
+    for token in tokens:
+        if "=" not in token:
+            key = token.lower().replace(" ", "-")
+            if key not in CHOICE_PRESETS:
+                raise BedtimeError("unknown preset %r; presets: %s" % (
+                    token, ", ".join(sorted(CHOICE_PRESETS))))
+            continue
+        key, _, value = token.partition("=")
+        key, value = key.strip().lower(), value.strip().lower()
+        if key == "count":
+            try:
+                int(value)
+            except ValueError:
+                raise BedtimeError("count is 3-5, got %r" % value)
+        elif key == "drift":
+            try:
+                float(value.rstrip("s"))
+            except ValueError:
+                raise BedtimeError("drift is seconds, got %r" % value)
+        elif key == "heat" and parse_heat_value(value) is None:
+            raise BedtimeError(
+                "heat is one of: %s (or 0-4)" % "/".join(HEAT_LEVELS))
     done = []
-    for pair in text.split():
+    # Preset token(s) first, so axis=value pairs override the preset
+    # (##CHOICES## dark count=5 heat=3). A bare preset is the old
+    # one-word form; an unknown bare word is an error, never ignored.
+    for token in tokens:
+        if "=" not in token:
+            done.append("preset=%s" % apply_choice_preset(story, token))
+    for pair in tokens:
         if "=" not in pair:
             continue
         key, _, value = pair.partition("=")
         key = key.strip().lower()
         value = value.strip().lower()
         if key == "count":
-            count = max(3, min(5, int(value)))
+            try:
+                count = max(3, min(5, int(value)))
+            except ValueError:
+                raise BedtimeError(
+                    "count is 3-5, got %r" % value)
             with story.lock:
                 adventure_state(story)["choice_count"] = count
                 story.save_state()
             done.append("count=%d" % count)
         elif key == "drift":
-            seconds = max(0, int(float(value.rstrip("s"))))
+            try:
+                seconds = max(0, int(float(value.rstrip("s"))))
+            except ValueError:
+                raise BedtimeError(
+                    "drift is seconds, got %r" % value)
             with story.lock:
                 adventure_state(story)["drift_timeout"] = seconds
                 story.save_state()
             done.append("drift=%ds" % seconds)
-        elif key == "heat" and normalize_heat(value):
+        elif key == "heat":
+            if parse_heat_value(value) is None:
+                raise BedtimeError(
+                    "heat is one of: %s (or 0-4)"
+                    % "/".join(HEAT_LEVELS))
             done.append("heat=%s" % set_heat(story, value))
         elif value in _WEIGHT_WORDS:
             define_axis(story, key, weight=_WEIGHT_WORDS[value])
@@ -3424,6 +3498,43 @@ def parse_choices_command(story, text):
             define_axis(story, key, range_label=value.replace("-", " "))
             done.append("%s range: %s" % (key, value))
     return "choices updated: %s" % (", ".join(done) or "nothing parsed")
+
+
+def apply_spec_controls(story, quick):
+    """Apply ##MODE## / ##HEAT## / ##CHOICES## from a parsed spec.
+
+    Returns status lines (empty when none of the fields is present).
+    Order: CHOICES first (a preset sets axes and a heat vibe), then
+    HEAT (explicit, overrides the preset's heat; even clean becomes
+    a deliberate ceiling), then MODE. An invalid value is reported
+    plainly and leaves that setting unchanged -- a spec typo must
+    never kill the start or silently become bedtime/clean."""
+    quick = quick or {}
+    lines = {}
+    if quick.get("choices"):
+        try:
+            lines["choices"] = parse_choices_command(
+                story, quick["choices"])
+        except BedtimeError as exc:
+            lines["choices"] = ("choices unchanged: %s" % exc)
+    if quick.get("heat"):
+        heat = parse_heat_value(quick["heat"])
+        if heat is None:
+            lines["heat"] = (
+                "heat unchanged: %r is not one of %s (or 0-4)"
+                % (str(quick["heat"]).strip(), "/".join(HEAT_LEVELS)))
+        else:
+            lines["heat"] = "heat: %s (%d/4, explicit)" % (
+                set_heat(story, heat), HEAT_LEVELS.index(heat))
+    if quick.get("mode"):
+        mode = parse_mode_value(quick["mode"])
+        if mode is None:
+            lines["mode"] = (
+                "mode unchanged: %r is not bedtime/adventure/drift"
+                % str(quick["mode"]).strip())
+        else:
+            lines["mode"] = "mode: %s" % set_mode(story, mode)
+    return [lines[k] for k in ("mode", "heat", "choices") if k in lines]
 
 
 def should_pause(mode, passages_since_choice):
@@ -6272,7 +6383,8 @@ def producer(story, context, controls, stop, out, state):
 LIVE_FIELDS = ("title", "cast", "setting", "purpose", "tags",
                "focus", "voice", "beats", "optional", "avoid",
                "twist", "aftermath", "tone", "length", "style",
-               "custom", "minutes", "phone", "options")
+               "custom", "minutes", "phone", "options",
+               "mode", "heat", "choices")
 _LIVE_LABELS = {"title": "Title", "cast": "Cast",
                 "setting": "Setting", "purpose": "Purpose",
                 "focus": "Focus", "beats": "Beats",
@@ -6310,6 +6422,19 @@ def apply_live_field(story, controls, field, value):
         queued = set_next_options(story, raw)
         return ("one-shot options queued (%d) for the next "
                 "decision, verbatim" % len(queued))
+    if field in ("mode", "heat", "choices"):
+        # Run controls, same grammar in a ##FIELD## paste as in a
+        # seed spec; bare shows the current setting.
+        raw = " ".join(str(value or "").split())
+        if not raw:
+            adv = adventure_state(story)
+            if field == "choices":
+                return parse_choices_command(story, "")
+            if field == "heat":
+                return "heat: %s (%s, or 0-4)" % (
+                    adv["heat"], "/".join(HEAT_LEVELS))
+            return "mode: %s (bedtime/adventure/drift)" % adv["mode"]
+        return "; ".join(apply_spec_controls(story, {field: raw}))
     value = " ".join(str(value or "").split())
     if field == "tags":
         if not value:
@@ -6411,11 +6536,18 @@ def tag_input_loop(story, stop, stream, controls=None, reader=None):
             # A quickfire/spec paste works live too, same fields.
             idea, quick = parse_quickfire(line)
             done = []
+            # Run controls apply as one unit, CHOICES before HEAT,
+            # whatever order the paste lists them in (template order
+            # is MODE/HEAT/CHOICES; explicit heat must still win
+            # over a preset's heat).
+            controls_quick = {k: quick.pop(k) for k in
+                              ("mode", "heat", "choices") if k in quick}
             for field, value in quick.items():
                 done.append(apply_live_field(
                     story, controls,
                     "custom" if field == "custom_prompt" else field,
                     value))
+            done.extend(apply_spec_controls(story, controls_quick))
             if idea:
                 done.append(apply_live_field(story, controls,
                                              "tags", idea))
@@ -6592,7 +6724,8 @@ def tag_input_loop(story, stop, stream, controls=None, reader=None):
                    "/title /cast /setting /purpose /tags /focus "
                    "/voice /beats /optional /avoid /twist "
                    "/aftermath /tone /length /style /custom "
-                   "/minutes /phone -- /field value sets, bare "
+                   "/minutes /phone /mode /heat /choices -- "
+                   "/field value sets, bare "
                    "/field shows, /field - clears. A ##FIELD## "
                    "paste works too. Plus /fix <correction> "
                    "/fixes /unfix /clear /pause /resume /rewind "
@@ -7777,7 +7910,14 @@ _QUICKFIRE_KEYS = {"tags": "tags", "style": "style", "mood": "style",
                    "story": "story",
                    # One-shot listener-written choice set for the
                    # next decision (see parse_user_options).
-                   "options": "options", "option": "options"}
+                   "options": "options", "option": "options",
+                   # Run controls (see apply_spec_controls):
+                   # ##MODE## bedtime|adventure|drift,
+                   # ##HEAT## clean|flirty|spicy|extra|filthy or 0-4,
+                   # ##CHOICES## preset and/or axis=value count=3-5
+                   # drift=seconds.
+                   "mode": "mode", "heat": "heat",
+                   "choices": "choices", "choice": "choices"}
 
 
 def parse_quickfire(text):
@@ -8241,6 +8381,28 @@ def _menu_own_idea(ui, ask, say, style=None, custom_prompt=""):
             argv += ["--options", quick["options"]]
             summary.append("One-shot options: %d queued"
                            % len(parse_user_options(quick["options"])))
+        if quick.get("mode"):
+            mode = parse_mode_value(quick["mode"])
+            if mode:
+                argv += ["--mode", mode]
+                summary.append("Mode: %s" % mode)
+            else:
+                summary.append("Mode ignored: %r is not "
+                               "bedtime/adventure/drift"
+                               % quick["mode"].strip())
+        if quick.get("heat"):
+            heat = parse_heat_value(quick["heat"])
+            if heat:
+                argv += ["--heat", heat]
+                summary.append("Heat: %s (%d/4)" % (
+                    heat, HEAT_LEVELS.index(heat)))
+            else:
+                summary.append("Heat ignored: %r is not %s (or 0-4)"
+                               % (quick["heat"].strip(),
+                                  "/".join(HEAT_LEVELS)))
+        if quick.get("choices"):
+            argv += ["--choices", quick["choices"]]
+            summary.append("Choices: %s" % quick["choices"].strip())
         resolved_voice = resolve_voice_name(quick.get("voice"))
         if resolved_voice:
             argv += ["--voice", resolved_voice]
@@ -9465,6 +9627,12 @@ def parse_args(argv=None):
                                  "filthy"],
                         help="heat preset (user control, changeable "
                              "live with /heat)")
+    parser.add_argument("--choices", metavar="TEXT",
+                        help="choice range: a preset (cozy/romantic/"
+                             "dark/chaotic/lore/flirty/spicy/extra/"
+                             "filthy) and/or axis=value pairs, "
+                             "count=3-5, drift=seconds; same grammar "
+                             "as ##CHOICES## in a seed or /choices live")
     parser.add_argument("--options", metavar="TEXT",
                         help="one-shot choice set for the first/next "
                              "decision, pipe-separated, verbatim "
@@ -9617,6 +9785,7 @@ def main(argv=None):
         print("Starter: %s" % starter_title)
     story = None
     resumed = False
+    spec_quick = {}
     if args.fork:
         story = fork_story(args.fork)
         print("Forked to %s (draft). Original untouched." % story.dir)
@@ -9648,6 +9817,7 @@ def main(argv=None):
         # (bedtime/adventure/drift): ##TITLE## ##CAST## ##SETTING##
         # ##TAGS## ##BEATS## ... all apply, not just a bare idea.
         idea, quick = parse_quickfire(seed or "")
+        spec_quick = quick
         if quick:
             print("Spec sections picked up: %s" % ", ".join(sorted(quick)))
             seed = _spec_seed(idea, quick) or DEFAULT_SEED
@@ -9684,6 +9854,22 @@ def main(argv=None):
         story.set_tags(args.tags)
     if args.custom_prompt is not None:
         story.set_custom_prompt(args.custom_prompt)
+    # ##MODE## / ##HEAT## / ##CHOICES## from the seed spec apply on
+    # start; an explicit CLI --mode/--adventure/--heat/--choices
+    # still wins over the spec field it names.
+    spec_controls = dict(spec_quick)
+    if getattr(args, "adventure", False) or getattr(args, "mode", None):
+        spec_controls.pop("mode", None)
+    if getattr(args, "heat", None):
+        spec_controls.pop("heat", None)
+    if getattr(args, "choices", None):
+        spec_controls.pop("choices", None)
+    for line in apply_spec_controls(story, spec_controls):
+        print("Spec %s" % line)
+    # CLI choices before CLI heat, so an explicit --heat wins over
+    # a --choices preset's heat (menu forwards both from a spec).
+    if getattr(args, "choices", None):
+        print(parse_choices_command(story, args.choices))
     if getattr(args, "adventure", False) or getattr(args, "mode", None):
         set_mode(story, args.mode or "adventure")
     if getattr(args, "heat", None):

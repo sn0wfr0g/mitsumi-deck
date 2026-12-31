@@ -1662,6 +1662,18 @@ class MenuTests(unittest.TestCase):
                                   "--seed", "a slow train",
                                   "--minutes", "30"])
 
+    def test_own_idea_spec_controls_forward_to_argv(self):
+        result, out = self.menu(
+            ["5", "a lighthouse ##TAGS## harbor ##MODE## adventure "
+                  "##HEAT## 2 ##CHOICES## dark count=5", "", ""])
+        self.assertEqual(result[result.index("--mode") + 1],
+                         "adventure")
+        self.assertEqual(result[result.index("--heat") + 1], "spicy")
+        self.assertEqual(result[result.index("--choices") + 1],
+                         "dark count=5")
+        self.assertIn("Heat: spicy (2/4)", out)
+        self.assertIn("Choices: dark count=5", out)
+
     def test_mood_skippable_own_idea_and_direct(self):
         # Enter at the mood screen: straight to ready, style custom
         # (never a silent cozy), idea and tags preserved.
@@ -2987,6 +2999,174 @@ class QuickfireTests(unittest.TestCase):
                          ("just an idea", {}))
         idea, found = bed.parse_quickfire("keep ##WAT## this")
         self.assertEqual((idea, found), ("keep ##WAT## this", {}))
+
+
+class SpecControlsTests(unittest.TestCase):
+    """Dec 31 2026: Jimi asked where heat/mode/choice-range live in
+    the template -- ##MODE## ##HEAT## ##CHOICES## spec fields."""
+
+    def make_story(self, td):
+        story = bed.Story(Path(td) / "s",
+                          {"seed": "seed", "spoken_chars": 0}, "")
+        story.dir.mkdir(parents=True)
+        story.story_path.touch()
+        story.save_state()
+        return story
+
+    def test_parse_fields_and_dash_is_unset(self):
+        idea, quick = bed.parse_quickfire(
+            "##TITLE## Lantern ##MODE## adventure ##HEAT## 2 "
+            "##CHOICES## dark count=5 ##END##")
+        self.assertEqual(quick["mode"], "adventure")
+        self.assertEqual(quick["heat"], "2")
+        self.assertEqual(quick["choices"], "dark count=5")
+        _idea, quick = bed.parse_quickfire(
+            "##MODE##\n-\n##HEAT##\n-\n##CHOICES##\n-\n##END##")
+        self.assertEqual(quick, {})
+
+    def test_heat_and_mode_value_scales(self):
+        for raw, want in (("clean", "clean"), ("0", "clean"),
+                          ("flirty", "flirty"), ("1", "flirty"),
+                          ("spicy", "spicy"), ("2", "spicy"),
+                          ("2/4", "spicy"), ("extra", "extra"),
+                          ("extra-spicy", "extra"), ("3", "extra"),
+                          ("filthy", "filthy"), ("4", "filthy")):
+            self.assertEqual(bed.parse_heat_value(raw), want, raw)
+        for raw in ("", "-", "lukewarm", "5", "-1"):
+            self.assertIsNone(bed.parse_heat_value(raw), raw)
+        for mode in ("bedtime", "adventure", "drift"):
+            self.assertEqual(bed.parse_mode_value(mode), mode)
+        self.assertIsNone(bed.parse_mode_value("chaos"))
+        self.assertIsNone(bed.parse_mode_value(""))
+
+    def test_apply_spec_controls_preset_then_explicit_heat(self):
+        with tempfile.TemporaryDirectory() as td:
+            story = self.make_story(td)
+            lines = bed.apply_spec_controls(story, {
+                "mode": "drift", "heat": "3",
+                "choices": "dark, count=5, drift=45, alignment=off"})
+            adv = bed.adventure_state(story)
+            self.assertEqual(adv["mode"], "drift")
+            # Explicit ##HEAT## 3 beats the dark preset's spicy.
+            self.assertEqual(adv["heat"], "extra")
+            self.assertTrue(adv["heat_explicit"])
+            self.assertEqual(adv["axes"]["dark"]["weight"], 3)
+            self.assertFalse(adv["axes"]["alignment"]["on"])
+            self.assertEqual(adv["choice_count"], 5)
+            self.assertEqual(adv["drift_timeout"], 45)
+            self.assertEqual(lines[0], "mode: drift")
+            self.assertIn("heat: extra (3/4, explicit)", lines[1])
+            self.assertIn("preset=dark", lines[2])
+            self.assertIn("count=5", lines[2])
+            again = bed.load_story(story.dir)
+            self.assertEqual(bed.adventure_state(again)["heat"],
+                             "extra")
+
+    def test_invalid_spec_values_leave_settings_unchanged(self):
+        with tempfile.TemporaryDirectory() as td:
+            story = self.make_story(td)
+            bed.set_mode(story, "adventure")
+            bed.set_heat(story, "spicy")
+            lines = bed.apply_spec_controls(story, {
+                "mode": "chaos", "heat": "lukewarm",
+                "choices": "nope count=5"})
+            adv = bed.adventure_state(story)
+            self.assertEqual(adv["mode"], "adventure")
+            self.assertEqual(adv["heat"], "spicy")
+            # Bad preset validated first: count never half-applied.
+            self.assertEqual(adv["choice_count"], 4)
+            self.assertTrue(all("unchanged" in line for line in lines))
+            with self.assertRaises(bed.BedtimeError):
+                bed.parse_choices_command(story, "dark count=x")
+            self.assertEqual(
+                bed.adventure_state(story)["axes"].get(
+                    "dark", {}).get("weight", 0), 0)
+
+    def test_live_fields_and_paste(self):
+        with tempfile.TemporaryDirectory() as td:
+            story = self.make_story(td)
+            self.assertIn("heat: filthy (4/4",
+                          bed.apply_live_field(story, None,
+                                               "heat", "4"))
+            self.assertEqual(bed.apply_live_field(
+                story, None, "mode", "adventure"), "mode: adventure")
+            out = bed.apply_live_field(story, None, "choices",
+                                       "romantic count=3 heat=0")
+            self.assertIn("preset=romantic", out)
+            adv = bed.adventure_state(story)
+            self.assertEqual(adv["choice_count"], 3)
+            self.assertEqual(adv["heat"], "clean")
+            self.assertTrue(adv["heat_explicit"])
+            self.assertIn("heat: clean",
+                          bed.apply_live_field(story, None, "heat", ""))
+            read_fd, write_fd = os.pipe()
+            os.write(write_fd, b"##MODE## drift\n##HEAT## spicy\n"
+                               b"##CHOICES## cozy count=5\n")
+            os.close(write_fd)
+            self.addCleanup(os.close, read_fd)
+            reader = bed._PasteLineReader(read_fd)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                bed.tag_input_loop(story, threading.Event(),
+                                   io.StringIO(""), reader=reader)
+            adv = bed.adventure_state(story)
+            self.assertEqual(adv["mode"], "drift")
+            # Explicit ##HEAT## wins over the cozy preset's clean,
+            # even though template order lists HEAT before CHOICES.
+            self.assertEqual(adv["heat"], "spicy")
+            self.assertEqual(adv["choice_count"], 5)
+            self.assertIn("mode: drift", buf.getvalue())
+
+    def test_main_start_applies_spec_cli_heat_wins(self):
+        with tempfile.TemporaryDirectory() as td:
+            names = ("require_kobold", "require_player",
+                     "ensure_kokoro", "run_story", "load_preferences",
+                     "save_preferences", "BASE_DIR")
+            old = {k: getattr(bed, k) for k in names}
+            seen = {}
+            try:
+                bed.BASE_DIR = Path(td)
+                bed.require_kobold = lambda any_model=False: (
+                    bed.EXPECTED_MODEL, 24576)
+                bed.require_player = lambda explicit=None: ["fake"]
+                bed.ensure_kokoro = lambda: None
+                bed.load_preferences = lambda: {}
+                bed.save_preferences = lambda data: None
+                bed.run_story = lambda story, *a, **k: (
+                    seen.update(story=story) or 0)
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    self.assertEqual(bed.main([
+                        "--new", "--minutes", "30",
+                        "--heat", "flirty",
+                        "--seed",
+                        "##TITLE## Lantern ##MODE## adventure "
+                        "##HEAT## 4 ##CHOICES## dark count=5 "
+                        "##STORY## Mara lit the lamp. ##END##"]), 0)
+                adv = bed.adventure_state(seen["story"])
+                self.assertEqual(adv["mode"], "adventure")
+                # CLI --heat wins over ##HEAT## 4.
+                self.assertEqual(adv["heat"], "flirty")
+                self.assertTrue(adv["heat_explicit"])
+                self.assertEqual(adv["choice_count"], 5)
+                self.assertEqual(adv["axes"]["dark"]["weight"], 3)
+                out = buf.getvalue()
+                self.assertIn("Spec mode: adventure", out)
+                self.assertIn("Spec choices updated:", out)
+                self.assertNotIn("Spec heat:", out)
+                # Menu forwards ##HEAT## + ##CHOICES## as CLI flags;
+                # explicit --heat still wins over the preset.
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(bed.main([
+                        "--new", "--minutes", "30", "--seed", "lamp",
+                        "--choices", "filthy count=3",
+                        "--heat", "flirty"]), 0)
+                adv = bed.adventure_state(seen["story"])
+                self.assertEqual(adv["heat"], "flirty")
+                self.assertEqual(adv["choice_count"], 3)
+            finally:
+                for k, v in old.items():
+                    setattr(bed, k, v)
 
 
 class VoiceAttributionTests(unittest.TestCase):

@@ -18,6 +18,9 @@ A field with nothing to say gets a dash, not deletion.
 ##AFTERMATH##
 ##TONE##
 ##LENGTH##
+##MODE##
+##HEAT##
+##CHOICES##
 ##STORY##
 ##OPTIONS##
 ##END##
@@ -36,6 +39,9 @@ A field with nothing to say gets a dash, not deletion.
 - AFTERMATH: 3 sentences, her state, what she notices, what she complains about; ends on a request, not a conclusion.
 - TONE: 4-6 sentences, register, line length, her tics, narrator's manner.
 - LENGTH: target and ceiling, two numbers.
+- MODE: (added 2026-12-31) one word — `bedtime` (never pauses, pure narration), `adventure` (pauses every passage for 3-5 tagged choices), or `drift` (pauses every 3 passages, auto-picks after the drift timeout). Dash = default (bedtime, or whatever the menu/CLI picked).
+- HEAT: (added 2026-12-31) the intensity slider, one word or its number: `clean`/`0` (warmth, held look, no sexual content), `flirty`/`1` (teasing, kiss offered/stolen, implied), `spicy`/`2` (clear desire, touching with intent, acts begun not detailed), `extra`/`3` (acts named plainly, no graphic detail; `extra-spicy` also parses), `filthy`/`4` (crude/explicit, kink already in TAGS, consenting adults — never gore/cruelty by itself). `2/4` form also parses. Setting HEAT in the spec is explicit: it overrides a CHOICES preset's heat, and even `clean`/`0` then counts as a deliberate ceiling. Dash = unset (preset/default heat, not a ceiling over a sexy prompt).
+- CHOICES: (added 2026-12-31) the range of adventure/drift choices, same grammar as live `/choices`: an optional preset name and/or `axis=value` pairs, commas optional, preset applies first and pairs override it. Presets: `cozy` (clean), `romantic` (flirty), `dark` (spicy, dark axis weighted — the one that unlocks extreme choices), `chaotic` (spicy, weirdness), `lore` (clean, lore; `lore-hound` also parses), and the heat ladder `flirty`/`spicy`/`extra`/`filthy`. Pairs: any axis name (built-ins direction/alignment/intensity/heat, plus definable ones like romance/dark/weirdness/lore/dirty-talk) `=0-5` weight or `off|low|med|high|max|on`, or `=hyphenated-range-label`; `count=3-5` choices per decision; `drift=<seconds>` drift auto-pick timeout (0 = never); `heat=<level|0-4>`. Example: `##CHOICES## dark count=5 drift=45 alignment=off` or just `##CHOICES## romantic`. Dash = defaults.
 - STORY: close third, present tense, narrator parenthetical asides one per beat, her dialogue italic, his plain.
 - OPTIONS: (added 2026-12-31) one-shot listener-written choice set for the NEXT adventure decision, presented verbatim, consumed once, then normal choice generation resumes. One option per line, or pipe-separated on one line (mixing allowed); optional numbering/bullets; optional trailing [tag · tag] per option; max 8 options; dash = none. Also works as a quickfire field anywhere in a seed, as a live ##OPTIONS## paste, as `/options a | b [tags] | c` live (`/options clear` drops a queued set, bare `/options` shows it), or as `--options "a | b | c"`. Example:
   ```
@@ -46,4 +52,6 @@ A field with nothing to say gets a dash, not deletion.
   ```
 - ##END##: double-hashed like every heading, own line, no punctuation. (Canonical per Jimi 2026-12-22; parsers still accept bare END.)
 
-Changed from v1: OPTIONAL added; pass-out, unconscious use, fixed damage ladder now optional not compulsory. STORY moved to end so scaffolding precedes it.
+MODE/HEAT/CHOICES also work as quickfire fields anywhere in a seed, as a live `##FIELD##` paste mid-story, and live as `/mode`, `/heat <level|0-4>`, `/choices ...`. On start the applied values print as `Spec mode: ...` / `Spec heat: ...` / `Spec choices updated: ...`; an invalid value prints plainly and leaves that setting unchanged. An explicit CLI flag (`--mode`/`--adventure`/`--heat`/`--choices`) wins over the spec field it names.
+
+Changed from v1: OPTIONAL added; pass-out, unconscious use, fixed damage ladder now optional not compulsory. STORY moved to end so scaffolding precedes it. OPTIONS and MODE/HEAT/CHOICES added 2026-12-31.
