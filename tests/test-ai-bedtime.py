@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import contextlib
 import importlib.machinery
 import importlib.util
 import io
@@ -2859,20 +2860,114 @@ class SevenFeaturesTests(unittest.TestCase):
 
 
 class PasteDrainTests(unittest.TestCase):
+    """Dec 30 2026 cascade: paste at the seed prompt fired leftover
+    lines through Minutes and Choose ("u" = undo). Simulated paste
+    over a real pipe through the raw-fd reader."""
+
+    def pipe_reader(self, data):
+        read_fd, write_fd = os.pipe()
+        os.write(write_fd, data)
+        os.close(write_fd)
+        self.addCleanup(os.close, read_fd)
+        return bed._PasteLineReader(read_fd)
+
     def test_multiline_paste_joins_into_one_answer(self):
         read_fd, write_fd = os.pipe()
         os.write(write_fd, b"line two\n\n")
         os.close(write_fd)
-        old_stdin = sys.stdin
+        old_stdin, old_reader = sys.stdin, bed._STDIN_READER
         sys.stdin = os.fdopen(read_fd, "r")
+        bed._STDIN_READER = None
         try:
             joined = bed._drain_paste("line one")
         finally:
             sys.stdin.close()
             sys.stdin = old_stdin
+            bed._STDIN_READER = old_reader
         # Trailing blank line (code-block paste) adds nothing and,
         # crucially, is consumed instead of submitting the next prompt.
         self.assertEqual(joined, "line one line two")
+
+    def test_seed_prompt_takes_whole_spec_paste(self):
+        reader = self.pipe_reader(
+            b"##TITLE## Lantern\n##CAST## Mara\n##BEATS## rain\n")
+        with io.StringIO() as buf, \
+                contextlib.redirect_stdout(buf):
+            seed = bed._prompt_seed(reader)
+        idea, quick = bed.parse_quickfire(seed)
+        self.assertEqual(quick, {"title": "Lantern", "cast": "Mara",
+                                 "beats": "rain"})
+        # Nothing left queued to cascade into Minutes/Choose.
+        self.assertEqual(reader.readline(), "")
+
+    def test_seed_prompt_bracketed_paste_markers_stripped(self):
+        reader = self.pipe_reader(
+            b"\x1b[200~line one\nline two\x1b[201~")
+        with contextlib.redirect_stdout(io.StringIO()):
+            seed = bed._prompt_seed(reader)
+        self.assertEqual(seed, "line one\nline two")
+
+    def test_minutes_paste_leftover_drained_not_cascaded(self):
+        reader = self.pipe_reader(b"45\nu\nChoose:\n")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(bed._prompt_minutes(reader), 45.0)
+        self.assertEqual(reader.readline(), "")
+
+    def test_minutes_non_number_reprompts_plainly(self):
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        reader = bed._PasteLineReader(read_fd)
+
+        def feed():
+            os.write(write_fd, b"u\nChoose:\n1. sheep\n")
+            time.sleep(0.4)   # burst drained; human answers reprompt
+            os.write(write_fd, b"30\n")
+            os.close(write_fd)
+
+        threading.Thread(target=feed).start()
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(bed._prompt_minutes(reader), 30.0)
+        self.assertIn("Minutes must be a number", buf.getvalue())
+
+    def _pending_story(self, td):
+        story = bed.Story(Path(td) / "s",
+                          {"seed": "seed", "spoken_chars": 0}, "")
+        story.dir.mkdir(parents=True)
+        story.story_path.touch()
+        story.save_state()
+        bed.set_mode(story, "adventure")
+        bed.present_choices(story, bed.parse_choices(
+            "1. Go left [safe]\n2. Go right [bold]\n"
+            "3. Stay [cozy]\n", 3), now=1000)
+        return story
+
+    def test_choice_paste_burst_executes_one_pick_only(self):
+        with tempfile.TemporaryDirectory() as td:
+            story = self._pending_story(td)
+            reader = self.pipe_reader(b"2\nu\n1\n")
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                bed.tag_input_loop(story, threading.Event(),
+                                   io.StringIO(""), reader=reader)
+            adv = bed.adventure_state(story)
+            # Picked Go right once; the leftover "u"/"1" never fired.
+            self.assertEqual([c["text"] for c in adv["choice_log"]],
+                             ["Go right"])
+            self.assertIsNone(adv["pending"])
+            self.assertIn("ignored 2 pasted line(s)", buf.getvalue())
+
+    def test_choice_insert_paste_joins_as_one_insert(self):
+        with tempfile.TemporaryDirectory() as td:
+            story = self._pending_story(td)
+            reader = self.pipe_reader(b"open the door\nslowly\n")
+            with contextlib.redirect_stdout(io.StringIO()):
+                bed.tag_input_loop(story, threading.Event(),
+                                   io.StringIO(""), reader=reader)
+            adv = bed.adventure_state(story)
+            self.assertEqual(len(adv["choice_log"]), 1)
+            self.assertIn("open the door slowly",
+                          adv["choice_log"][0]["text"])
 
 
 

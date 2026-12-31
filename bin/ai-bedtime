@@ -1134,6 +1134,212 @@ def status(message):
         print("[ai-bedtime] %s" % message, flush=True)
 
 
+# --------------------------------------------------------- paste input --
+# Dec 30 2026 cascade: a multi-line paste at the Adventure seed prompt
+# had its first line eaten as the seed and the leftover lines queued
+# in the tty fired one by one through Minutes, the story's Choose
+# prompt ("u" = undo!), and back in ai-menu as redraw spam. Root
+# cause beyond the single-line prompts: input()/readline() buffer
+# internally, so select() on the fd sees nothing while whole paste
+# lines sit in Python's buffer, defeating any fd-level drain.
+# Fix: read the tty fd directly with os.read into our own buffer,
+# shared across seed -> minutes -> live input, so every queued line
+# is visible and can be joined (seed/spec paste) or discarded
+# (minutes/choice/menu leftovers) instead of cascading.
+PASTE_DRAIN_SECONDS = 0.15
+_BRACKET_START = b"\x1b[200~"
+_BRACKET_END = b"\x1b[201~"
+
+
+def _strip_bracketed_paste(text):
+    return (str(text).replace("\x1b[200~", "")
+            .replace("\x1b[201~", ""))
+
+
+class _PasteLineReader:
+    """Unbuffered line reader over a raw fd, paste-aware.
+
+    readline() returns one line (with trailing newline, "" on EOF,
+    like a file). drain_lines() returns every further complete line
+    already buffered or arriving within a short idle timeout -- the
+    rest of a paste burst. A bracketed paste (ESC[200~ ... ESC[201~)
+    is returned by readline() as one multi-line unit, markers
+    stripped, even if no newline follows the end marker.
+    """
+
+    def __init__(self, fd):
+        self.fd = fd
+        self.buf = b""
+        self.eof = False
+        self._ended_bracket = False
+
+    def _fill(self, timeout):
+        """Read one chunk; False on timeout/EOF."""
+        if self.eof:
+            return False
+        try:
+            ready, _w, _x = select.select([self.fd], [], [], timeout)
+        except (OSError, ValueError):
+            self.eof = True
+            return False
+        if not ready:
+            return False
+        try:
+            chunk = os.read(self.fd, 65536)
+        except OSError:
+            self.eof = True
+            return False
+        if not chunk:
+            self.eof = True
+            return False
+        self.buf += chunk
+        return True
+
+    def _take_line(self):
+        """Pop one complete line from the buffer, or None."""
+        self._ended_bracket = False
+        end = self.buf.find(_BRACKET_END)
+        newline = self.buf.find(b"\n")
+        if end != -1 and (newline == -1 or end < newline):
+            # Bracketed paste ends mid-buffer; the paste is one unit
+            # even without a trailing newline.
+            line, self.buf = self.buf[:end], self.buf[end + len(
+                _BRACKET_END):]
+            self._ended_bracket = True
+            if self.buf.startswith(b"\r\n"):
+                self.buf = self.buf[2:]
+            elif self.buf.startswith(b"\n"):
+                self.buf = self.buf[1:]
+            return line.decode("utf-8", "replace") + "\n"
+        if newline == -1:
+            return None
+        line, self.buf = self.buf[:newline + 1], self.buf[newline + 1:]
+        return line.decode("utf-8", "replace")
+
+    def readline(self):
+        parts = []
+        while True:
+            line = self._take_line()
+            if line is None:
+                if self.eof:
+                    if self.buf:
+                        line = self.buf.decode("utf-8", "replace")
+                        self.buf = b""
+                    elif parts:
+                        break
+                    else:
+                        return ""
+                else:
+                    self._fill(None)
+                    continue
+            if _BRACKET_START.decode() in line and \
+                    not self._ended_bracket:
+                parts.append(line)
+                continue
+            if parts and not self._ended_bracket:
+                parts.append(line)
+                continue
+            if parts:
+                parts.append(line)
+                break
+            return _strip_bracketed_paste(line)
+        return _strip_bracketed_paste("".join(parts))
+
+    def drain_lines(self, timeout=PASTE_DRAIN_SECONDS):
+        """Extra complete lines from a paste burst (markers stripped).
+
+        Waits up to `timeout` idle seconds for the next chunk, so a
+        paste delivered in pieces still joins; a human typing the
+        next answer cannot beat 150ms, so real input is never eaten.
+        A partial line (no newline yet) stays buffered for the next
+        readline instead of being consumed half-typed.
+        """
+        lines = []
+        deadline = time.monotonic() + 2.0
+        while len(lines) < 10000 and time.monotonic() < deadline:
+            line = self._take_line()
+            if line is not None:
+                lines.append(_strip_bracketed_paste(line))
+                continue
+            if self.eof or not self._fill(timeout):
+                break
+        return lines
+
+
+_STDIN_READER = None
+
+
+def _stdin_reader():
+    """The one shared tty reader (buffer must survive prompt to
+    prompt, or lines read past a prompt would be lost)."""
+    global _STDIN_READER
+    if _STDIN_READER is None:
+        try:
+            _STDIN_READER = _PasteLineReader(sys.stdin.fileno())
+        except (AttributeError, OSError, ValueError):
+            return None   # mocked stdin: caller falls back to input()
+    return _STDIN_READER
+
+
+def _prompt_paste(prompt, reader=None):
+    """Prompt whose answer may be a whole multi-line paste, joined
+    with newlines so ##SPEC## sections keep their structure."""
+    if reader is None and (_STDIN_READER is not None
+                           or sys.stdin.isatty()):
+        reader = _stdin_reader()
+    if reader is None:
+        return _strip_bracketed_paste(input(prompt))
+    sys.stdout.write(prompt)
+    sys.stdout.flush()
+    first = reader.readline()
+    if first == "":
+        raise EOFError
+    return "\n".join([first.rstrip("\n")] +
+                     [line.rstrip("\n")
+                      for line in reader.drain_lines()])
+
+
+def _prompt_single(prompt, reader=None):
+    """Prompt taking exactly one line; paste leftovers are drained
+    and discarded so they cannot answer the next prompt."""
+    if reader is None and (_STDIN_READER is not None
+                           or sys.stdin.isatty()):
+        reader = _stdin_reader()
+    if reader is None:
+        return _strip_bracketed_paste(input(prompt))
+    sys.stdout.write(prompt)
+    sys.stdout.flush()
+    first = reader.readline()
+    if first == "":
+        raise EOFError
+    reader.drain_lines()
+    return _strip_bracketed_paste(first.rstrip("\n"))
+
+
+def _prompt_seed(reader=None):
+    return _prompt_paste(
+        "Story seed [rainy neon Vegas]: ", reader).strip() \
+        or DEFAULT_SEED
+
+
+def _prompt_minutes(reader=None):
+    """Minutes prompt that reprompts plainly instead of dying or
+    letting a paste leftover cascade into the story."""
+    while True:
+        raw = _prompt_single("Minutes [60]: ", reader).strip()
+        if not raw:
+            return 60.0
+        try:
+            minutes = float(raw)
+        except ValueError:
+            print("Minutes must be a number (or Enter for 60).")
+            continue
+        if not (0.02 <= minutes <= 480):
+            print("Minutes must be between 0.02 and 480.")
+            continue
+        return minutes
+
+
 def _env_float(name, default):
     try:
         return float(os.environ.get(name, default))
@@ -5547,7 +5753,7 @@ def apply_live_field(story, controls, field, value):
     return "unknown field /%s; /help lists them" % field
 
 
-def tag_input_loop(story, stop, stream, controls=None):
+def tag_input_loop(story, stop, stream, controls=None, reader=None):
     """Live steering: one typed line + Enter sets the current tags.
 
     Tags steer the next passage generated after any already in progress;
@@ -5557,28 +5763,39 @@ def tag_input_loop(story, stop, stream, controls=None):
     /save puts this story in the Library, /draft moves it back; both
     are one locked state write, so narration never notices.
     """
+    if reader is None and stream is sys.stdin and sys.stdin.isatty():
+        reader = _stdin_reader()
     while not stop.is_set():
         try:
-            line = stream.readline()
+            line = reader.readline() if reader is not None \
+                else stream.readline()
         except (OSError, ValueError):
             return
         if line == "":  # EOF / Ctrl-D
             return
         # A multi-line paste arrives as many queued lines. Drain
-        # them into one so a ##FIELD## block pastes proper instead
-        # of firing line by line. TTY only: piped input keeps its
-        # one-command-per-line meaning.
-        if stream is sys.stdin and sys.stdin.isatty():
-            while True:
-                ready, _w, _x = select.select([sys.stdin], [], [],
-                                              0.05)
-                if not ready:
-                    break
-                extra = stream.readline()
-                if extra == "":
-                    break
-                line += " " + extra.strip()
-        line = line.strip()
+        # them so a ##FIELD## block pastes proper instead of firing
+        # line by line, and so paste leftovers can never execute as
+        # extra picks at a decision point. The raw-fd reader sees
+        # lines Python's buffered stdin would hide from select().
+        # Piped/StringIO input keeps one-command-per-line meaning.
+        extras = reader.drain_lines() if reader is not None else []
+        first = _strip_bracketed_paste(line).strip()
+        pending = bool(adventure_state(story).get("pending"))
+        if extras and pending and re.fullmatch(r"[0-9]+|r|u", first,
+                                               re.IGNORECASE):
+            # One pick per burst: the first line picks, the rest of
+            # the paste is discarded, never queued as more picks
+            # (Dec 30: a leftover "u" undid a choice).
+            status("ignored %d pasted line(s) after your pick"
+                   % len(extras))
+            line = first
+        elif extras:
+            line = " ".join([first] + [extra.strip()
+                                       for extra in extras
+                                       if extra.strip()])
+        else:
+            line = first
         if not line:
             continue
         if "##" in line:
@@ -6708,28 +6925,32 @@ def _drain_paste(first):
     good" and skips editing entirely. Only real terminal input is
     drained; mocked asks in tests are untouched.
     """
-    parts = [first]
-    try:
-        while select.select([sys.stdin], [], [], 0.05)[0]:
-            line = sys.stdin.readline()
-            if not line:
-                break
-            parts.append(line.rstrip("\n"))
-    except (OSError, ValueError):
-        pass
+    # Raw-fd reader: select()+readline() misses lines already
+    # sitting in Python's stdin buffer (the Dec 30 cascade).
+    reader = _STDIN_READER
+    if reader is None:
+        try:
+            reader = _PasteLineReader(sys.stdin.fileno())
+        except (OSError, ValueError):
+            return first
+    parts = [first] + [line.rstrip("\n")
+                       for line in reader.drain_lines()]
     return " ".join(p.strip() for p in parts if p.strip())
 
 
 def _menu_ask(ask, prompt):
+    if ask is input and sys.stdin.isatty():
+        # TTY only: one answer, paste leftovers drained/discarded.
+        # A piped stdin (tests, scripts) legitimately queues one
+        # answer per line and must not be drained into one.
+        try:
+            return _prompt_single(prompt).strip()
+        except (EOFError, KeyboardInterrupt):
+            raise _MenuQuit()
     try:
-        raw = ask(prompt).strip()
+        return ask(prompt).strip()
     except (EOFError, KeyboardInterrupt):
         raise _MenuQuit()
-    if ask is input and sys.stdin.isatty():
-        # TTY only: a piped stdin (tests, scripts) legitimately queues
-        # one answer per line and must not be joined into one.
-        raw = _drain_paste(raw)
-    return raw
 
 
 _QUICKFIRE_KEYS = {"tags": "tags", "style": "style", "mood": "style",
@@ -8584,7 +8805,8 @@ def main(argv=None):
     elif not args.new and not args.seed and sys.stdin.isatty():
         existing = latest_story()
         if existing:
-            answer = input("Resume latest story? [Y/n] ").strip().lower()
+            answer = _prompt_single(
+                "Resume latest story? [Y/n] ").strip().lower()
             if answer not in ("n", "no"):
                 story = existing
                 resumed = True
@@ -8597,7 +8819,7 @@ def main(argv=None):
             except OSError as exc:
                 raise BedtimeError("Cannot read --seed-file: %s" % exc)
         if seed is None and sys.stdin.isatty():
-            seed = input("Story seed [rainy neon Vegas]: ").strip() or DEFAULT_SEED
+            seed = _prompt_seed()
         # Quickfire / FORMAT SPEC v2 sections in the seed, any mode
         # (bedtime/adventure/drift): ##TITLE## ##CAST## ##SETTING##
         # ##TAGS## ##BEATS## ... all apply, not just a bare idea.
@@ -8625,14 +8847,7 @@ def main(argv=None):
 
     minutes = args.minutes
     if minutes is None:
-        if sys.stdin.isatty():
-            raw = input("Minutes [60]: ").strip()
-            try:
-                minutes = float(raw) if raw else 60.0
-            except ValueError:
-                raise BedtimeError("Minutes must be a number.")
-        else:
-            minutes = 60.0
+        minutes = _prompt_minutes() if sys.stdin.isatty() else 60.0
     if not (0.02 <= minutes <= 480):
         raise BedtimeError("Minutes must be between 0.02 and 480.")
 

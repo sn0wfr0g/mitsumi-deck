@@ -36,7 +36,7 @@
 # AI_KOBOLD_URL, AI_TAVERN_URL, AI_KOKORO_URL, AI_INNKEEPER_URL,
 # AI_OLLAMA_URL, AI_PROBE_TIMEOUT, AI_SERVICE_WAIT, AI_BACKUP_DIR,
 # AI_BIN_DIR.
-import json, os, shutil, socket, subprocess, sys, tarfile, threading, time
+import json, os, select, shutil, socket, subprocess, sys, tarfile, threading, time
 import urllib.request
 from datetime import datetime
 from urllib.parse import urlparse
@@ -172,11 +172,144 @@ def divider():
     return ST.dim(("─" if ST.on else "-") * frame_w())
 
 
-def ask(prompt):
+# Paste cascade guard (Dec 30 2026): leftover lines from a multi-line
+# paste queued in the tty answered prompt after prompt -- each "?"
+# line redrew the whole deck. input() buffers internally, so
+# select() on the fd cannot see lines Python already swallowed;
+# read the fd directly with os.read into our own buffer instead,
+# take one line, and drain/discard the rest of the burst.
+PASTE_DRAIN_SECONDS = 0.12
+_BRACKET_START = b"\x1b[200~"
+_BRACKET_END = b"\x1b[201~"
+
+
+class _PasteLineReader:
+    """Unbuffered line reader over a raw fd, paste-aware."""
+
+    def __init__(self, fd):
+        self.fd = fd
+        self.buf = b""
+        self.eof = False
+        self._ended_bracket = False
+
+    def _fill(self, timeout):
+        if self.eof:
+            return False
+        try:
+            ready, _w, _x = select.select([self.fd], [], [], timeout)
+        except (OSError, ValueError):
+            self.eof = True
+            return False
+        if not ready:
+            return False
+        try:
+            chunk = os.read(self.fd, 65536)
+        except OSError:
+            self.eof = True
+            return False
+        if not chunk:
+            self.eof = True
+            return False
+        self.buf += chunk
+        return True
+
+    def _take_line(self):
+        self._ended_bracket = False
+        end = self.buf.find(_BRACKET_END)
+        newline = self.buf.find(b"\n")
+        if end != -1 and (newline == -1 or end < newline):
+            line, self.buf = self.buf[:end], self.buf[end + len(
+                _BRACKET_END):]
+            self._ended_bracket = True
+            if self.buf.startswith(b"\r\n"):
+                self.buf = self.buf[2:]
+            elif self.buf.startswith(b"\n"):
+                self.buf = self.buf[1:]
+            return line.decode("utf-8", "replace") + "\n"
+        if newline == -1:
+            return None
+        line, self.buf = self.buf[:newline + 1], self.buf[newline + 1:]
+        return line.decode("utf-8", "replace")
+
+    def readline(self):
+        parts = []
+        while True:
+            line = self._take_line()
+            if line is None:
+                if self.eof:
+                    if self.buf:
+                        line = self.buf.decode("utf-8", "replace")
+                        self.buf = b""
+                    elif parts:
+                        break
+                    else:
+                        return ""
+                else:
+                    self._fill(None)
+                    continue
+            if "\x1b[200~" in line and not self._ended_bracket:
+                parts.append(line)
+                continue
+            if parts and not self._ended_bracket:
+                parts.append(line)
+                continue
+            if parts:
+                parts.append(line)
+                break
+            return line.replace("\x1b[200~", "").replace(
+                "\x1b[201~", "")
+        return "".join(parts).replace("\x1b[200~", "").replace(
+            "\x1b[201~", "")
+
+    def drain_lines(self, timeout=PASTE_DRAIN_SECONDS):
+        """Discard the rest of a paste burst: every complete line
+        already buffered or arriving within a short idle timeout.
+        A partial line stays buffered for the next prompt."""
+        lines = []
+        deadline = time.monotonic() + 2.0
+        while len(lines) < 10000 and time.monotonic() < deadline:
+            line = self._take_line()
+            if line is not None:
+                lines.append(line)
+                continue
+            if self.eof or not self._fill(timeout):
+                break
+        return lines
+
+
+_STDIN_READER = None
+
+
+def _stdin_reader():
+    global _STDIN_READER
+    if _STDIN_READER is None:
+        try:
+            _STDIN_READER = _PasteLineReader(sys.stdin.fileno())
+        except (AttributeError, OSError, ValueError):
+            return None   # mocked stdin: caller falls back to input()
+    return _STDIN_READER
+
+
+def ask(prompt, reader=None):
+    if reader is None and (_STDIN_READER is not None
+                           or sys.stdin.isatty()):
+        reader = _stdin_reader()
+    if reader is None:
+        try:
+            return input(prompt).strip()
+        except (EOFError, KeyboardInterrupt):
+            raise Quit()
+    sys.stdout.write(prompt)
+    sys.stdout.flush()
     try:
-        return input(prompt).strip()
-    except (EOFError, KeyboardInterrupt):
+        line = reader.readline()
+    except (OSError, ValueError):
         raise Quit()
+    if line == "":
+        raise Quit()
+    reader.drain_lines()   # paste leftovers never answer next prompt
+    return line.replace("\x1b[200~", "").replace(
+        "\x1b[201~", "").strip()
 
 
 def pause():

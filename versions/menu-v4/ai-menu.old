@@ -1,0 +1,1009 @@
+#!/usr/bin/env python3
+# ai-menu v4 - the MiTSUMi deck, lean again.
+#
+# v2's body, v3's skin. v2 was 699 lines and fast; v3 grew to 7,566
+# lines of fitted frames, pop-outs, palettes and machine tools. v4
+# keeps what earned its keep and drops the rest:
+#
+#   * Dispatcher/display only. Every action runs the existing ai-*
+#     command that already does the work (ai-nike name unchanged);
+#     model rows/contexts come from `ai-load --list-json`, so sizing
+#     logic lives in exactly one place.
+#   * Status probed live on every redraw, short timeouts, in parallel.
+#     A down service renders down/? and can never stall the menu.
+#     Nothing in the header is assumed.
+#   * HUD tree: PLAY / MODELS / MAKE / MACHINE / SYSTEM on one screen,
+#     rare stuff one drill-down away (Manage >, Cards >, Tools >).
+#   * v3 skin: solid bright-white labels (no alternating rows, no dim
+#     description column beside bright text - readability, Dec 22),
+#     bright teal numbers, purple-to-hot-pink gradient section bars,
+#     hot-pink capital shortcut letter inside each label (Shift+key).
+#     Numbers work too; 0/q quits; exit is always visible.
+#   * Adventure / Library Manager entries exist before their features
+#     land: if the command/flag is not there yet, the menu says so
+#     plainly instead of crashing or pretending.
+#
+#   ai-menu           normal menu
+#   ai-menu --plain   no color, no links (also NO_COLOR/TERM=dumb/non-tty)
+#   ai-menu --self-check  verify no menu section/entry is stale: every
+#                     action has a dispatch handler, shortcuts unique,
+#                     target commands exist, feature flags present
+#                     (ai-bedtime --adventure, ai-library). Exit 1 and
+#                     name each stale/missing piece plainly.
+#
+# Env overrides (testing): AI_STATE_FILE, AI_TAGS_FILE, AI_MODEL_GUIDE,
+# AI_LOAD_BIN, AI_BEDTIME_BIN, AI_LIBRARY_BIN, AI_NVIDIA_SMI,
+# AI_KOBOLD_URL, AI_TAVERN_URL, AI_KOKORO_URL, AI_INNKEEPER_URL,
+# AI_OLLAMA_URL, AI_PROBE_TIMEOUT, AI_SERVICE_WAIT, AI_BACKUP_DIR,
+# AI_BIN_DIR.
+import json, os, shutil, socket, subprocess, sys, tarfile, threading, time
+import urllib.request
+from datetime import datetime
+from urllib.parse import urlparse
+
+HOME = os.path.expanduser("~")
+STATE = os.environ.get("AI_STATE_FILE",
+                       os.path.join(HOME, ".config/ai-model/current"))
+TAGS_FILE = os.environ.get("AI_TAGS_FILE",
+                           os.path.join(HOME, ".config/ai-model/tags.json"))
+GUIDE = os.environ.get("AI_MODEL_GUIDE",
+                       os.path.join(HOME, ".config/ai-model/MODEL-GUIDE.md"))
+SMI = os.environ.get("AI_NVIDIA_SMI", "nvidia-smi")
+PROBE = float(os.environ.get("AI_PROBE_TIMEOUT", "0.4"))
+SVC_WAIT = float(os.environ.get("AI_SERVICE_WAIT", "3"))
+URLS = {
+    "kobold": os.environ.get("AI_KOBOLD_URL", "http://127.0.0.1:5001"),
+    "tavern": os.environ.get("AI_TAVERN_URL", "http://127.0.0.1:8000"),
+    "kokoro": os.environ.get("AI_KOKORO_URL", "http://127.0.0.1:8880"),
+    "innkeeper": os.environ.get("AI_INNKEEPER_URL", "http://127.0.0.1:48912"),
+    "ollama": os.environ.get("AI_OLLAMA_URL", "http://127.0.0.1:11434"),
+}
+URLS = {k: v.rstrip("/") for k, v in URLS.items()}
+
+CATEGORIES = [
+    ("rp", "RP / story"), ("chat", "Chat / companion"),
+    ("instruct", "Uncensored instruct"), ("thinking", "Thinking / reasoning"),
+    ("small", "Small / fast"), ("forge", "Card-forge candidates"),
+    ("llm", "Other project / llm"), ("untagged", "Untagged"),
+]
+# Every rotating tip is true of the installed scripts (checked 2026-12-14).
+TIPS = [
+    "ai-load --plan <model> shows VRAM math, loads nothing.",
+    "Explicit context is never auto-shrunk; the automatic one is.",
+    "Unholy/Tiefighter: 4096-trained Llama-2, short memory.",
+    "After a Kobold restart, SillyTavern may need Connect again.",
+    "ai-model still works - the flat alphabetical picker, no filters.",
+]
+
+
+class Quit(Exception):
+    pass
+
+
+# ---------- skin (v3 palette, v2 simplicity) ----------
+class Style:
+    def __init__(self, plain=False, tty=None):
+        self.on = (not plain
+                   and (sys.stdout.isatty() if tty is None else tty)
+                   and "NO_COLOR" not in os.environ
+                   and os.environ.get("TERM", "") != "dumb")
+
+    def _w(self, code, s):
+        return "\033[%sm%s\033[0m" % (code, s) if self.on else s
+
+    # High-contrast palette for aging eyes (Jimi, Dec 22): labels solid
+    # bright white, numbers bright teal, shortcut letter hot pink,
+    # sections purple fading to hot pink. No alternating rows, no
+    # per-letter color flips, no dim text beside bright labels.
+    def title(self, s):   return self._w("1;96", s)    # bright teal
+    def num(self, s):     return self._w("1;96", s)    # bright teal keys
+    def label(self, s):   return self._w("1;97", s)    # solid bright white
+    def hot(self, s):     return self._w("1;38;5;198", s)  # hot pink
+    def dim(self, s):     return self._w("38;5;252", s)    # near-white grey
+    def up(self, s):      return self._w("1;32", s)
+    def warn(self, s):    return self._w("1;33", s)
+    def fail(self, s):    return self._w("1;31", s)
+
+    def section(self, s):
+        # Purple -> hot pink gradient, one 256-color step per char.
+        if not self.on:
+            return s
+        stops = (141, 135, 170, 169, 205, 198)  # violet..hot pink
+        chars = [c for c in s if not c.isspace()]
+        out, seen = [], 0
+        for c in s:
+            if c.isspace():
+                out.append(c)
+                continue
+            idx = min(len(stops) - 1, seen * len(stops) // max(1, len(chars)))
+            out.append("\033[1;38;5;%dm%s" % (stops[idx], c))
+            seen += 1
+        return "".join(out) + "\033[0m"
+
+    def link(self, url, s):
+        # OSC 8 Ctrl-click, color tty only; callers pass probed-up only.
+        if not self.on:
+            return s
+        return "\033]8;;%s\033\\%s\033]8;;\033\\" % (url, s)
+
+
+ST = Style()
+
+
+def width():
+    return max(60, shutil.get_terminal_size((80, 24)).columns)
+
+
+def frame_w():
+    return min(width(), 78)
+
+
+def trunc(s, n):
+    s = str(s)
+    if len(s) <= n:
+        return s
+    if n < 7:
+        return s[:n]
+    keep = n - 3
+    return s[:(keep + 1) // 2] + "..." + s[-(keep // 2):]
+
+
+def banner():
+    w = frame_w()
+    if ST.on:
+        tag, rest = "░▒▓ MiTSUMi ▓▒░", " selekta // RTX 3060 "
+        fill = max(1, w - len(tag) - len(rest))
+        return ST.title(tag) + ST.dim("─" * fill + rest)
+    tag, rest = ".: MiTSUMi :.", " selekta // RTX 3060 "
+    fill = max(1, w - len(tag) - len(rest))
+    return tag + "-" * fill + rest
+
+
+def section_bar(label):
+    w = frame_w()
+    if ST.on:
+        head = "▓▒░ %s ░▒▓" % label
+        return ST.section(head) + ST.dim("─" * max(1, w - len(head)))
+    head = "==[ %s ]" % label
+    return head + "-" * max(1, w - len(head))
+
+
+def divider():
+    return ST.dim(("─" if ST.on else "-") * frame_w())
+
+
+def ask(prompt):
+    try:
+        return input(prompt).strip()
+    except (EOFError, KeyboardInterrupt):
+        raise Quit()
+
+
+def pause():
+    ask(ST.dim("[Enter] back to menu "))
+
+
+# ---------- probes (short, parallel, never assumed) ----------
+def _tcp(url):
+    u = urlparse(url)
+    try:
+        with socket.create_connection((u.hostname, u.port), timeout=PROBE):
+            return True
+    except OSError:
+        return False
+
+
+def _kobold():
+    """(up, model-name-or-None) from Kobold's own API."""
+    try:
+        with urllib.request.urlopen(URLS["kobold"] + "/api/v1/model",
+                                    timeout=PROBE + 0.6) as r:
+            data = json.load(r)
+    except Exception:
+        return False, None
+    name = data.get("result") if isinstance(data, dict) else None
+    if not name:
+        try:
+            with urllib.request.urlopen(URLS["kobold"] + "/v1/models",
+                                        timeout=PROBE + 0.6) as r:
+                name = json.load(r)["data"][0]["id"]
+        except Exception:
+            name = None
+    return True, (str(name).split("/", 1)[-1] if name else None)
+
+
+def _vram():
+    try:
+        r = subprocess.run(
+            [SMI, "--query-gpu=memory.used,memory.total,memory.free",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=3)
+        used, total, free = [int(x) for x in r.stdout.strip().split(",")]
+        return used, total, free
+    except Exception:
+        return None
+
+
+def _top_hog():
+    try:
+        r = subprocess.run(
+            [SMI, "--query-compute-apps=pid,process_name,used_memory",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=3)
+        apps = []
+        for line in r.stdout.splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) == 3 and parts[2].isdigit():
+                apps.append((int(parts[2]), parts[1]))
+        return max(apps) if apps else None
+    except Exception:
+        return None
+
+
+def probe_all(jobs=None):
+    """Run all probes in parallel; a dead service costs one timeout,
+    never a stall. Failures render down/None - never a guess."""
+    out = {}
+    if jobs is None:
+        jobs = {"kobold": _kobold, "vram": _vram}
+        for k in ("tavern", "kokoro", "innkeeper", "ollama"):
+            jobs[k] = (lambda k=k: _tcp(URLS[k]))
+    def _guarded(k, f):
+        try:
+            out[k] = f()
+        except Exception:
+            pass            # defaults below render it down/?, no traceback
+    threads = [threading.Thread(target=_guarded, args=(k, f), daemon=True)
+               for k, f in jobs.items()]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=4)
+    out.setdefault("kobold", (False, None))
+    out.setdefault("vram", None)
+    for k in ("tavern", "kokoro", "innkeeper", "ollama"):
+        out.setdefault(k, False)
+    out["hog"] = None
+    if out["vram"] and out["vram"][2] < 2048 and not out["kobold"][0]:
+        out["hog"] = _top_hog()   # GPU held by something else: name it
+    return out
+
+
+# ---------- models / tags (picker view over ai-load --list-json) ----------
+_models = None
+
+
+def ai_load_bin():
+    if os.environ.get("AI_LOAD_BIN"):
+        return os.environ["AI_LOAD_BIN"]
+    beside = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ai-load")
+    return beside if os.path.isfile(beside) else "ai-load"
+
+
+def get_models(refresh=False):
+    global _models
+    if _models is None or refresh:
+        try:
+            r = subprocess.run([ai_load_bin(), "--list-json"],
+                               capture_output=True, text=True, timeout=30)
+            _models = json.loads(r.stdout) if r.returncode == 0 else []
+        except Exception:
+            _models = []
+    return _models
+
+
+def load_tags():
+    try:
+        return json.load(open(TAGS_FILE)).get("models", {})
+    except Exception:
+        return {}
+
+
+def tag_entry(model, tags):
+    for key in [model["rel"]] + model.get("copies", []) + [model["name"]]:
+        if key in tags:
+            return tags[key]
+    return {"tags": ["untagged"]}
+
+
+def picked_rel():
+    try:
+        return open(STATE).read().strip()
+    except OSError:
+        return ""
+
+
+def find_picked(models):
+    cur = picked_rel()
+    if not cur:
+        return None, cur
+    for m in models:
+        if cur == m["rel"] or cur in m.get("copies", []):
+            return m, cur
+    bare = [m for m in models if m["name"] == cur]
+    return (bare[0] if len(bare) == 1 else None), cur
+
+
+def stem(name):
+    return name[:-5] if str(name).lower().endswith(".gguf") else str(name)
+
+
+# ---------- dispatch ----------
+def run(argv):
+    """Run an ai-* command inheriting the terminal. Returns exit code."""
+    try:
+        return subprocess.run(argv).returncode
+    except FileNotFoundError:
+        print(ST.fail("%s not found on PATH - not installed yet?" % argv[0]))
+        return 127
+    except KeyboardInterrupt:
+        print()
+        return 130
+
+
+def svc_state(key, label):
+    up = _tcp(URLS[key])
+    print("%s probed %s." % (label, "up" if up else "down"))
+    return up
+
+
+# ---------- header (pure render: status dict in, lines out) ----------
+def header_lines(st, models):
+    w = width()
+    pick, cur = find_picked(models)
+    up, running = st["kobold"]
+    lines = []
+    if pick:
+        name = trunc(stem(pick["rel"]), max(20, min(w, 78) - 34))
+        lines.append("Picked   %-42s %5d ctx - %.2f GiB"
+                     % (name, pick["ctx"], pick["size_bytes"] / 1024**3))
+    elif cur:
+        lines.append("Picked   %s %s" % (trunc(cur, 42),
+                     ST.warn("(stale - not in the model list)")))
+    else:
+        lines.append("Picked   (none - pIck a Model first)")
+    if up and running:
+        lines.append("Running  %-42s %s" % (trunc(running, 42),
+                     ST.link(URLS["kobold"], ST.up("Kobold up"))))
+    elif up:
+        lines.append("Running  (Kobold up, model unreadable)")
+    else:
+        lines.append("Running  " + ST.dim("Kobold down"))
+
+    def svc(key, label, linkable=True):
+        if st[key]:
+            s = ST.up(label + " up")
+            return ST.link(URLS[key], s) if linkable else s
+        return ST.dim(label + " down")
+
+    line = "Services " + " - ".join([svc("tavern", "Tavern"),
+                                     svc("kokoro", "Kokoro", linkable=False),
+                                     svc("innkeeper", "Innkeeper")])
+    if st["ollama"]:
+        line += " - " + ST.up("Ollama up")
+    lines.append(line)
+    if st["vram"]:
+        used, total, free = st["vram"]
+        lines.append("VRAM     {:,} / {:,} MiB used - {:,} MiB free".format(
+            used, total, free))
+    if st["hog"]:
+        lines.append(ST.warn(
+            "         GPU mostly held by %s (%s MiB), Kobold down."
+            % (st["hog"][1], format(st["hog"][0], ","))))
+    mismatch = bool(pick and up and running
+                    and stem(pick["name"]) != running)
+    if mismatch:
+        lines.append(ST.warn("Picked is not running - Load / Switch loads it."))
+    return lines, mismatch
+
+
+# ---------- model picker (category first, view over --list-json) ----------
+def model_row(i, m, entry, pick, running):
+    mark = " "
+    if running and stem(m["name"]) == running:
+        mark = ST.up("*")
+    elif pick and m["rel"] == pick["rel"]:
+        mark = ST.warn("o")
+    flags = [f for f, on in (("try-first", entry.get("try_first")),
+                             ("rec quant", entry.get("recommended_quant")),
+                             ("untested arch", entry.get("untested_arch")))
+             if on]
+    name_w = max(24, min(width(), 116) - 52)
+    s = "%s %s %s %5d ctx %5.2f GiB" % (
+        ST.num("%3d" % (i + 1)), mark,
+        ST.label("%-*s" % (name_w, trunc(m["rel"], name_w))), m["ctx"],
+        m["size_bytes"] / 1024**3)
+    if flags:
+        s += "  " + ST.dim(", ".join(flags))
+    return s
+
+
+def choose_from(rows, title, tags, pick, running):
+    """List rows; return a model, None for back, or ('search', text)."""
+    while True:
+        print()
+        print(section_bar(title.upper()))
+        print(ST.dim("  (%d)  * running  o picked" % len(rows)))
+        for i, m in enumerate(rows):
+            print(model_row(i, m, tag_entry(m, tags), pick, running))
+        print(ST.dim("  / search    0 back"))
+        c = ask("> ")
+        if c in ("", "0", "q"):
+            return None
+        if c.startswith("/"):
+            return ("search", c[1:].strip())
+        if c.isdigit() and 1 <= int(c) <= len(rows):
+            return rows[int(c) - 1]
+        print("?")
+
+
+def search_rows(models, tags, text):
+    if not text:
+        text = ask("Search: ")
+    q = text.lower()
+    rows = [m for m in models
+            if q in m["rel"].lower()
+            or q in " ".join(tag_entry(m, tags).get("tags", []))
+            or q in tag_entry(m, tags).get("note", "").lower()]
+    return rows, "Search: %s" % text
+
+
+def picker(mode="pick"):
+    """pick: write state (+offer load). plan: return the model."""
+    models = get_models(refresh=True)
+    if not models:
+        print(ST.fail("ai-load --list-json gave no models."))
+        return None
+    tags = load_tags()
+    pick, _ = find_picked(models)
+    running = _kobold()[1]
+    by_cat = {k: [m for m in models
+                  if k in tag_entry(m, tags).get("tags", ["untagged"])]
+              for k, _l in CATEGORIES}
+    while True:
+        print()
+        print(ST.section("Pick a model" if mode == "pick" else "Check a model")
+              + ST.dim("  (counts overlap - models can carry several tags)"))
+        shown = [(k, l) for k, l in CATEGORIES if by_cat[k]]
+        for i, (k, l) in enumerate(shown):
+            print(" %s  %s (%d)" % (ST.num(str(i + 1)),
+                                    ST.label("%-24s" % l), len(by_cat[k])))
+        print(" %s  %s (%d)" % (ST.num(str(len(shown) + 1)),
+                                ST.label("%-24s" % "Everything"), len(models)))
+        print(ST.dim("  / search    0 back"))
+        c = ask("> ")
+        if c in ("", "0", "q"):
+            return None
+        if c.startswith("/"):
+            rows, title = search_rows(models, tags, c[1:].strip())
+        elif c.isdigit() and 1 <= int(c) <= len(shown):
+            k, l = shown[int(c) - 1]
+            rows, title = by_cat[k], l
+        elif c.isdigit() and int(c) == len(shown) + 1:
+            rows, title = models, "Everything"
+        else:
+            print("?")
+            continue
+        while rows is not None:
+            if not rows:
+                print("No matches.")
+                break
+            got = choose_from(rows, title, tags, pick, running)
+            if got is None:
+                break
+            if isinstance(got, tuple):
+                rows, title = search_rows(models, tags, got[1])
+                continue
+            if mode == "plan":
+                return got
+            os.makedirs(os.path.dirname(STATE), exist_ok=True)
+            with open(STATE, "w") as f:
+                f.write(got["rel"] + "\n")
+            print("Active model: %s" % got["rel"])
+            print("Load context: %d (nominal; ai-load may step it down "
+                  "if free VRAM is short)" % got["ctx"])
+            note = tag_entry(got, tags).get("note")
+            if note:
+                print(ST.dim(note))
+            if ask("Load it now? [y/N] ").lower() == "y":
+                load_picked()
+            return got
+
+
+# ---------- actions (dispatch only; the ai-* command does the work) ----------
+def load_picked():
+    rc = run([ai_load_bin()])
+    if rc == 0:
+        up, _running = _kobold()
+        if up:
+            pick, _ = find_picked(get_models())
+            ctx = (" to %d" % pick["ctx"]) if pick else ""
+            print("Set SillyTavern context%s (nominal - ai-load may have "
+                  "stepped it down; its line above is the truth), hit "
+                  "Connect if Tavern was open." % ctx)
+            print(ST.link(URLS["tavern"], "Open SillyTavern")
+                  + ("" if ST.on else "  " + URLS["tavern"]))
+    return rc
+
+
+def adventure_argv(help_text):
+    """[ai-bedtime, --adventure] when the flag exists, else None."""
+    if help_text and "adventure" in help_text.lower():
+        return [os.environ.get("AI_BEDTIME_BIN", "ai-bedtime"), "--adventure"]
+    return None
+
+
+def adventure():
+    bed = os.environ.get("AI_BEDTIME_BIN", "ai-bedtime")
+    if not shutil.which(bed) and not os.path.isfile(bed):
+        print(ST.fail("ai-bedtime is not installed yet - nothing run."))
+        return 127
+    try:
+        r = subprocess.run([bed, "--help"], capture_output=True,
+                           text=True, timeout=10)
+        help_text = (r.stdout or "") + (r.stderr or "")
+    except Exception:
+        help_text = ""
+    argv = adventure_argv(help_text)
+    if argv is None:
+        print(ST.warn("Adventure mode is not installed yet - this "
+                      "ai-bedtime has no --adventure flag."))
+        print("Bedtime still works from the PLAY menu.")
+        return 127
+    return run(argv)
+
+
+def library_manager():
+    lib = os.environ.get("AI_LIBRARY_BIN", "ai-library")
+    if not shutil.which(lib) and not os.path.isfile(lib):
+        print(ST.warn("Library Manager is not installed yet - "
+                      "no ai-library command found."))
+        return 127
+    return run([lib])
+
+
+def quick_card():
+    f = ask("Story file (blank cancels): ")
+    if not f:
+        return
+    f = os.path.expanduser(f)
+    if not os.path.isfile(f):
+        print(ST.fail("No such file: %s" % f))
+        return
+    n = ask("Character name (blank=auto): ")
+    verbose = ask("Verbose, watch it work? [y/N] ").lower() == "y"
+    argv = ["ai-forge-v" if verbose else "ai-forge"]
+    if n:
+        argv += ["--char", n]
+    run(argv + [f])
+
+
+def innkeeper():
+    if _tcp(URLS["innkeeper"]):
+        print("Innkeeper already up: "
+              + ST.link(URLS["innkeeper"], URLS["innkeeper"]))
+        return
+    run(["ai-innkeeper"])
+    svc_state("innkeeper", "Innkeeper")
+
+
+def import_menu():
+    print()
+    print(section_bar("IMPORT LOOSE MODELS"))
+    print(" %s  %s" % (ST.num("1"), ST.label("Scan only, change nothing")))
+    print(" %s  %s" % (ST.num("2"), ST.label("Import (moves loose GGUFs)")))
+    print(" %s  %s" % (ST.num("3"), ST.label("Missing report, read-only")))
+    print(ST.dim("  0 back"))
+    c = ask("> ")
+    global _models
+    if c == "1":
+        run(["ai-import", "--scan"])
+    elif c == "2":
+        run(["ai-import"])
+        _models = None
+    elif c == "3":
+        run(["ai-import", "--missing"])
+    elif c not in ("", "0", "q"):
+        print("?")
+
+
+def services_menu():
+    print()
+    print(section_bar("SERVICES"))
+    print(" %s  %s" % (ST.num("1"), ST.label("SillyTavern only (ai-st)")))
+    print(" %s  %s" % (ST.num("2"), ST.label("Kokoro TTS toggle (ai-kok)")))
+    print(ST.dim("  0 back"))
+    c = ask("> ")
+    if c == "1":
+        run(["ai-st"])
+        if not svc_state("tavern", "Tavern"):
+            print(ST.dim("(may still be starting - header will show it)"))
+    elif c == "2":
+        before = _tcp(URLS["kokoro"])
+        run(["ai-kok"])   # blind toggle: report probed state, not its claim
+        deadline = time.time() + SVC_WAIT
+        while time.time() < deadline and _tcp(URLS["kokoro"]) == before:
+            time.sleep(0.25)
+        svc_state("kokoro", "Kokoro")
+    elif c not in ("", "0", "q"):
+        print("?")
+
+
+def doctor():
+    """One pasteable read-only screen: probed status, stale/missing
+    self-check, + ai-gpu. Restarts stay in Services (Jimi, 2026-12-30)."""
+    st = probe_all()
+    print()
+    print(section_bar("DOCTOR"))
+    for line in header_lines(st, get_models())[0]:
+        print(line)
+    print(divider())
+    ok, problems = self_check()
+    print("self-check: %s" % ("OK - no stale sections" if ok else "STALE"))
+    for problem in problems:
+        print("  " + problem)
+    print(divider())
+    return run(["ai-gpu"])
+
+
+def backup_scripts():
+    """Dated tarball of ~/.local/bin/ai-* - scripts only, no content."""
+    bin_dir = os.environ.get("AI_BIN_DIR", os.path.join(HOME, ".local/bin"))
+    dest_dir = os.environ.get("AI_BACKUP_DIR", os.path.join(HOME, "ai/backups"))
+    try:
+        names = sorted(n for n in os.listdir(bin_dir)
+                       if n.startswith("ai-") or n.startswith("ai_"))
+    except OSError:
+        names = []
+    if not names:
+        print(ST.fail("No ai-* scripts found in %s - nothing backed up."
+                      % bin_dir))
+        return 127
+    os.makedirs(dest_dir, exist_ok=True)
+    dest = os.path.join(dest_dir, "ai-scripts-%s.tar.gz"
+                        % datetime.now().strftime("%Y%m%d-%H%M%S"))
+    with tarfile.open(dest, "w:gz") as tar:
+        for n in names:
+            tar.add(os.path.join(bin_dir, n), arcname=n)
+    print("Backed up %d scripts to %s" % (len(names), dest))
+    return 0
+
+
+def stop_everything():
+    print(ST.warn("ai-stop kills Kobold, stops Ollama models, kills the "
+                  "node server."))
+    print(ST.dim("Known gap: it calls docker for Kokoro, which runs under "
+                 "podman - Kokoro may survive; Services > Kokoro toggle "
+                 "stops it."))
+    if ask("Stop everything? [y/N] ").lower() == "y":
+        run(["ai-stop"])
+    else:
+        print("Kept running.")
+
+
+def guide():
+    print()
+    print(section_bar("WHICH MODEL FOR WHAT"))
+    rows = [
+        ("RP / story", "Rocinante-12B v1.1 Q5, 24576 - verified live"),
+        ("RP, longest memory", "Mag-Mell or UnslopNemo 12B, 32768"),
+        ("RP, old-school", "Unholy, 4096 only - set Tavern to 4096"),
+        ("Chat / companion", "Stheno 8B Q5, 32768"),
+        ("Uncensored instruct", "qwen3-14b-abliterated - may auto-shrink"),
+        ("Thinking", "deepseek-r1-distill-qwen-14b, 16384"),
+        ("Small / fast", "rp/Fallen-Gemma3-4B, 32768, 2.32 GiB"),
+        ("Card forge", "current ai-conf roles - do not swap casually"),
+        ("Experiments", "Qwen3.5 / Gemma4 / Castor: arch untested here"),
+    ]
+    for k, v in rows:
+        print(ST.label(" %-22s %s" % (k, v)))
+    print(ST.dim("Full guide: %s%s" % (GUIDE,
+                 "" if os.path.isfile(GUIDE) else "  (not installed)")))
+    print(ST.dim("Tags are editable: %s" % TAGS_FILE))
+
+
+def check_model():
+    m = picker("plan")
+    if m:
+        run([ai_load_bin(), "--plan", m["rel"]])
+
+
+# ---------- the tree (HUD: daily up top, rare one drill-down away) ----------
+# (shortcut, label-with-hot-letter, action-id). Numbers are assigned in
+# order at render time and never move within a release. Shortcut is
+# Shift+letter; the letter sits inside the label, capitalized, hot pink
+# (Stop's X is the one exception - shown in the key column instead).
+MENU = [
+    ("PLAY", [
+        ("T", "Start MiTSUMi", "start"),
+        ("B", "Bedtime", "bedtime"),
+        ("A", "Adventure", "adventure"),
+    ]),
+    ("MODELS", [
+        ("I", "pIck a Model", "pick"),
+        ("L", "Load / Switch Model", "load"),
+        ("M", "Manage Models >", "manage"),
+    ]),
+    ("MAKE", [
+        ("P", "PromPt", "prompt"),
+        ("C", "Cards >", "cards"),
+        ("R", "Library ManageR", "library"),
+    ]),
+    ("MACHINE", [
+        ("O", "dOctor", "doctor"),
+        ("G", "liGhts", "lights"),
+        ("D", "keyboarD", "keyboard"),
+    ]),
+    ("SYSTEM", [
+        ("S", "Status", "status"),
+        ("V", "serVices", "services"),
+        ("Y", "sYstem Tools >", "tools"),
+        ("U", "backUp My Scripts", "backup"),
+        ("X", "Stop Everything", "stop"),
+    ]),
+]
+
+SUBMENUS = {
+    "manage": ("MANAGE MODELS", [
+        ("G", "Model Guide", "guide"),
+        ("I", "Import Loose Models", "import"),
+        ("C", "Check a Model", "check"),
+        ("O", "Ollama Models", "ollama"),
+    ]),
+    "cards": ("CARDS", [
+        ("Q", "Quick Card", "quick-card"),
+        ("D", "Deep Card", "deep-card"),
+        ("C", "Card Manager", "card-manager"),
+        ("F", "Fine-Tune", "fine-tune"),
+    ]),
+    # Trimmed 2026-12-30: no duplicates of Status/Services entries.
+    "tools": ("SYSTEM TOOLS", [
+        ("M", "Missing Models Report", "missing"),
+    ]),
+}
+
+
+def flat_items(menu=MENU):
+    """[(number, shortcut, label, action)] in display order."""
+    out, n = [], 0
+    for _section, items in menu:
+        for shortcut, label, action in items:
+            n += 1
+            out.append((n, shortcut, label, action))
+    return out
+
+
+def paint_label(shortcut, label):
+    """Solid white label; shortcut letter hot pink where it appears."""
+    if not ST.on:
+        return label
+    if shortcut in label:
+        head, _sep, tail = label.partition(shortcut)
+        return ST.label(head) + ST.hot(shortcut) + ST.label(tail)
+    return ST.label(label)
+
+
+def menu_lines(menu=MENU):
+    lines, n = [], 0
+    for section, items in menu:
+        lines.append(section_bar(section))
+        for shortcut, label, _action in items:
+            n += 1
+            key = "" if shortcut in label else "  " + ST.hot(shortcut)
+            lines.append("%s  %s%s" % (ST.num("%3d" % n),
+                                       paint_label(shortcut, label), key))
+    lines.append("%s  %s" % (ST.num("%3d" % 0), ST.label("Quit")))
+    return lines
+
+
+def resolve(choice, menu=MENU):
+    """Number or Shift+letter -> action id; 'quit', '' (redraw), None."""
+    c = choice.strip()
+    if c in ("0", "q"):
+        return "quit"
+    if c == "":
+        return ""
+    for n, shortcut, _label, action in flat_items(menu):
+        if c == str(n) or c == shortcut:
+            return action
+    return None
+
+
+def submenu(name):
+    title, items = SUBMENUS[name]
+    menu = [(title, items)]
+    while True:
+        print()
+        for line in menu_lines(menu):
+            print(line)
+        print(ST.dim("  0 back"))
+        action = resolve(ask("> "), menu)
+        if action in ("quit", ""):
+            return
+        if action is None:
+            print("?")
+            continue
+        dispatch(action)
+        pause()
+        return
+
+
+def dispatch(action):
+    """One action id -> one existing command (or honest not-installed)."""
+    if action in SUBMENUS:
+        submenu(action)
+    elif action == "start":
+        run(["ai-nike"])               # name stays ai-nike, label MiTSUMi
+    elif action == "bedtime":
+        run([os.environ.get("AI_BEDTIME_BIN", "ai-bedtime")])
+    elif action == "adventure":
+        adventure()
+    elif action == "pick":
+        picker("pick")
+    elif action == "load":
+        load_picked()
+    elif action == "prompt":
+        run(["ai-prompt"])
+    elif action == "library":
+        library_manager()
+    elif action == "doctor":
+        doctor()
+    elif action == "lights":
+        run(["ai-lights"])
+    elif action == "keyboard":
+        run(["ai-kbd"])
+    elif action == "status":
+        run(["ai-gpu"])
+    elif action == "services":
+        services_menu()
+    elif action == "backup":
+        backup_scripts()
+    elif action == "stop":
+        stop_everything()
+    elif action == "guide":
+        guide()
+    elif action == "import":
+        import_menu()
+    elif action == "check":
+        check_model()
+    elif action == "ollama":
+        run(["ai-models"])
+    elif action == "quick-card":
+        quick_card()
+    elif action == "deep-card":
+        run(["ai-makecard"])
+    elif action == "card-manager":
+        innkeeper()
+    elif action == "fine-tune":
+        # No fake buttons: say what is missing until the flow is real.
+        print(ST.warn("Fine-Tune is not built yet - no QLoRA flow "
+                      "exists to launch. Nothing run."))
+    elif action == "tavern":
+        run(["ai-st"])
+        svc_state("tavern", "Tavern")
+    elif action == "kokoro":
+        before = _tcp(URLS["kokoro"])
+        run(["ai-kok"])
+        deadline = time.time() + SVC_WAIT
+        while time.time() < deadline and _tcp(URLS["kokoro"]) == before:
+            time.sleep(0.25)
+        svc_state("kokoro", "Kokoro")
+    elif action == "missing":
+        run(["ai-import", "--missing"])
+    else:
+        print("?")
+
+
+BUILD = "menu-v4 2026-12-30"
+# Action -> external command it needs (None = internal/submenu).
+ACTION_COMMANDS = {
+    "start": "ai-nike", "bedtime": "ai-bedtime", "adventure": "ai-bedtime",
+    "prompt": "ai-prompt", "library": "ai-library", "lights": "ai-lights",
+    "keyboard": "ai-kbd", "status": "ai-gpu", "ollama": "ai-models",
+    "deep-card": "ai-makecard", "tavern": "ai-st", "kokoro": "ai-kok",
+    "missing": "ai-import", "load": "ai-load", "pick": "ai-load",
+}
+
+
+def self_check(which=None, help_for=None):
+    """Stale-section check (Jimi, 2026-12-30): a menu entry left over
+    from a previous build must be caught, not discovered by clicking.
+    Returns (ok, [problem lines])."""
+    which = which or shutil.which
+    problems = []
+    menus = [("main", MENU)] + [(k, [(v[0], v[1])])
+                                for k, v in SUBMENUS.items()]
+    seen_actions = set()
+    for menu_name, menu in menus:
+        shortcuts = {}
+        for section, items in menu:
+            if not items:
+                problems.append("STALE section %s/%s is empty"
+                                % (menu_name, section))
+            for shortcut, label, action in items:
+                seen_actions.add(action)
+                if shortcut in shortcuts:
+                    problems.append(
+                        "STALE shortcut %s reused in %s (%s, %s)"
+                        % (shortcut, menu_name, shortcuts[shortcut], label))
+                shortcuts[shortcut] = label
+                if action not in SUBMENUS and \
+                        action not in ACTION_COMMANDS and \
+                        action not in ("doctor", "services", "backup",
+                                       "stop", "guide", "import", "check",
+                                       "quick-card", "card-manager",
+                                       "fine-tune"):
+                    problems.append("STALE entry %s (%s) has no dispatch "
+                                    "handler" % (label, action))
+    for action, command in sorted(ACTION_COMMANDS.items()):
+        if action in seen_actions and not which(command):
+            problems.append("MISSING %s needs %s, not on PATH "
+                            "(not installed, or stale entry)"
+                            % (action, command))
+    # Feature-flag handshake: entry exists only if the build behind it
+    # actually supports it.
+    if help_for is None:
+        def help_for(command):
+            try:
+                out = subprocess.run([command, "--help"],
+                                     capture_output=True, text=True,
+                                     timeout=5)
+                return out.stdout + out.stderr
+            except Exception:
+                return ""
+    if which("ai-bedtime") and "--adventure" not in help_for("ai-bedtime"):
+        problems.append("STALE Adventure entry: ai-bedtime has no "
+                        "--adventure flag (older build installed)")
+    return (not problems), problems
+
+
+def main(argv):
+    global ST
+    ST = Style(plain="--plain" in argv)
+    if "--self-check" in argv:
+        ok, problems = self_check()
+        print("ai-menu %s self-check: %s" % (BUILD, "OK" if ok else "STALE"))
+        for problem in problems:
+            print("  " + problem)
+        return 0 if ok else 1
+    if [a for a in argv if a not in ("--plain",)]:
+        sys.exit("usage: ai-menu [--plain] [--self-check]")
+    tip_i = 0
+    try:
+        while True:
+            st = probe_all()
+            print()
+            print(banner())
+            lines, mismatch = header_lines(st, get_models())
+            for line in lines:
+                print(line)
+            print(divider())
+            for line in menu_lines():
+                print(line)
+            if st["kobold"][0] and not mismatch:
+                tip = "SillyTavern context should match the loaded model."
+            elif st["hog"]:
+                tip = "Free the GPU before loading - ai-load will refuse a hog."
+            else:
+                tip = TIPS[tip_i % len(TIPS)]
+                tip_i += 1
+            foot = ("░▒▓ tip: " if ST.on else ".: tip: ") + tip
+            print(ST.dim(trunc(foot, frame_w()) if len(foot) > frame_w()
+                         else foot))
+            action = resolve(ask("> "))
+            if action == "quit":
+                break
+            if action == "":
+                continue            # redraw with fresh probes
+            if action is None:
+                print("?")
+                continue
+            dispatch(action)
+            pause()
+    except Quit:
+        print()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
