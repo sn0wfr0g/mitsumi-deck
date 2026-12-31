@@ -68,6 +68,111 @@ TEXT_BUFFER_CHARS = 3000
 # a clear error, so the user can split it into separate corrections.
 MAX_CORRECTION_CHARS = 4000
 
+# Preset "hard" (Jimi, 2026-12-31): a named bundle of TONE/AVOID/
+# VOICE defaults plus core direction, loadable as ##PRESET## hard in
+# a seed/spec/live paste, /preset hard live, or --style hard.
+# Merge rule: an explicit TONE/AVOID/VOICE in the spec overrides the
+# preset default field by field; the core direction always applies.
+HARD_TONE = ("Filthy, flat, dry. No warmth. Lines short. "
+             "Narrator reports actions.")
+HARD_AVOID = ("Romance, affection, feelings stated, her becoming "
+              "articulate, anyone explaining the sex, soft landing.")
+HARD_VOICE = ("crude anatomical terms. Banned: sweet, tender, "
+              "gentle, warm, butterflies, lovely, overwhelming, blur.")
+HARD_CORE = ("Do not soften. No feelings, no warm, no butterflies, "
+             "no sweet endings. She never becomes articulate. He "
+             "never explains. Crude anatomical words. Report "
+             "actions, not sensations. Every orgasm is described "
+             "plainly. Every scene ends practical, not tender.")
+PRESET_DEFAULTS = {
+    "hard": {"tone": HARD_TONE, "avoid": HARD_AVOID,
+             "voice": HARD_VOICE, "core": HARD_CORE,
+             "endings": "practical, not tender"},
+}
+
+
+def normalize_preset(value):
+    """First word of a ##PRESET## value, if it names a known preset.
+
+    The standalone block Jimi wrote carries the defaults spelled out
+    after the name ("hard\\nTONE default: ..."), so only the first
+    token is the name; the rest is documentation, never direction
+    beyond the built-in defaults. Dash/off/none/empty = no preset.
+    Returns the preset name or None."""
+    token = str(value or "").strip().lower().split()
+    token = token[0].strip(".,;:()[]") if token else ""
+    return token if token in PRESET_DEFAULTS else None
+
+
+def choices_preset_tokens(choices):
+    """Bare preset tokens in a ##CHOICES## value, in order."""
+    tokens = [t.strip(",;") for t in
+              str(choices or "").replace(",", " ").split()
+              if t.strip(",;")]
+    return [t.lower().replace(" ", "-") for t in tokens
+            if "=" not in t]
+
+
+def resolve_preset_routes(quick=None, style=None):
+    """Dedupe the three routes to a preset into one resolution.
+
+    Routes: seed/spec ##PRESET##, ##CHOICES## naming the preset
+    (e.g. ##CHOICES## hard count=4), and --style naming it. All
+    three naming the same preset resolve ONCE: returns
+    (preset_name, [routes that named it]) or (None, []). A route
+    naming something else (##CHOICES## romantic, --style cozy)
+    is not a preset route and never blocks the preset."""
+    quick = quick or {}
+    routes = {}
+    name = normalize_preset(quick.get("preset"))
+    if name:
+        routes.setdefault(name, []).append("preset")
+    for token in choices_preset_tokens(quick.get("choices")):
+        if token in PRESET_DEFAULTS:
+            routes.setdefault(token, []).append("choices")
+    style_name = str(style or "").strip().lower()
+    if style_name in PRESET_DEFAULTS:
+        routes.setdefault(style_name, []).append("style")
+    if not routes:
+        return None, []
+    # One preset exists today; if several ever do, the explicit
+    # ##PRESET## route wins, then choices, then style.
+    for route in ("preset", "choices", "style"):
+        for name, named in routes.items():
+            if route in named:
+                return name, named
+    return None, []
+
+
+def merge_preset_fields(quick, preset=None):
+    """Resolver merge: preset first, explicit fields overwrite.
+
+    Returns {tone, avoid, voice, core, endings} with exactly one
+    value per field -- preset default text and explicit spec text
+    for the same field never stack. Explicit TONE/AVOID win over
+    the default; explicit VOICE wins when it is vocabulary (a
+    narrator voice id is not VOICE-field content, so the default
+    fills it). The preset sets TONE/AVOID/VOICE only: never HEAT,
+    MODE, LENGTH, MINUTES, count, drift, or any axis."""
+    quick = quick or {}
+    if preset is None:
+        preset, _routes = resolve_preset_routes(quick)
+    defaults = PRESET_DEFAULTS.get(preset) or {}
+    merged = {}
+    for key in ("tone", "avoid"):
+        merged[key] = str(quick.get(key) or "").strip() \
+            or defaults.get(key, "")
+    voice = str(quick.get("voice") or "").strip()
+    if voice and not resolve_voice_name(voice):
+        merged["voice"] = voice
+    else:
+        merged["voice"] = defaults.get("voice", "")
+    merged["core"] = defaults.get("core", "")
+    merged["endings"] = defaults.get("endings", "")
+    merged["preset"] = preset
+    return merged
+
+
 # Genre lives here, never in the neutral core instructions. The old core
 # hard-coded warm, slow, low-stakes, sparse dialogue, which fought every
 # seed/tag/correction that asked for anything else. A style is reusable
@@ -169,6 +274,12 @@ STYLES = {
         "inns, villages, and problems that matter to the characters "
         "without becoming grim. Warmth is allowed, saccharine drift is "
         "not; keep events, choices, and jokes coming."),
+    "hard": (
+        "Filthy, flat, dry. No warmth. Lines short. Narrator reports "
+        "actions, not sensations. " + HARD_CORE + " Avoid: "
+        + HARD_AVOID + " Voice: " + HARD_VOICE
+        + " Explicit TONE/AVOID/VOICE in the seed or spec override "
+          "these defaults field by field; the core direction stands."),
     "custom": (
         "No house genre. The seed, tags, and corrections alone define "
         "tone, pacing, dialogue, stakes, and relationships; follow them "
@@ -217,6 +328,11 @@ RHYTHMS = {
         "one simple errand, one form or line, a deadpan obstruction, a "
         "machine taking it personally, escalating humiliation, then dry "
         "understatement."),
+    "hard": (
+        "short flat lines; actions reported in order; crude "
+        "anatomical words; she stays inarticulate, he never "
+        "explains; orgasms plain; scene ends practical, not tender. "
+        "No warmth, no feelings stated, no soft landing."),
 }
 
 # Adult-animation rhythms, kept in one table so a style's text, execution
@@ -3246,6 +3362,13 @@ CHOICE_PRESETS = {
     "filthy": {"heat": "filthy", "axes": {
         "direction": 1, "alignment": 2, "intensity": 2, "heat": 5,
         "dirty-talk": 3}},
+    # hard is IN the closed preset enum, not beside it (Jimi,
+    # 2026-12-31): ##CHOICES## hard is legal and resolves the hard
+    # preset (TONE/AVOID/VOICE defaults + core, deduped against
+    # ##PRESET## hard and --style hard). The preset sets those
+    # fields only -- no HEAT, MODE, LENGTH, MINUTES, count, drift,
+    # or axis comes from it; heat/axes here stay untouched.
+    "hard": {"heat": None, "axes": {}, "preset": "hard"},
 }
 CHOICE_PRESETS["extra-spicy"] = CHOICE_PRESETS["extra"]
 CHOICE_PRESETS["lore-hound"] = CHOICE_PRESETS["lore"]
@@ -3399,12 +3522,20 @@ def apply_choice_preset(story, name):
     with story.lock:
         adv = adventure_state(story)
         # A preset's clean heat is a vibe, not an explicit ceiling;
-        # heat_explicit is left as-is (see adventure_state).
-        adv["heat"] = preset["heat"]
+        # heat_explicit is left as-is (see adventure_state). A
+        # heat of None (hard) leaves heat exactly as set: the hard
+        # preset sets TONE/AVOID/VOICE only.
+        if preset.get("heat") is not None:
+            adv["heat"] = preset["heat"]
         for axis_name, weight in preset["axes"].items():
             define_axis(story, axis_name, weight=weight)
         story.save_state()
-        return key
+    if preset.get("preset"):
+        # Resolve through the one preset path; dedupe inside
+        # apply_preset makes ##PRESET## + ##CHOICES## + --style
+        # count once, never stacked.
+        apply_preset(story, preset["preset"])
+    return key
 
 
 _WEIGHT_WORDS = {"off": 0, "low": 1, "med": 2, "medium": 2,
@@ -4687,9 +4818,17 @@ def corrections_text(corrections):
                      if str(v).strip())
 
 
-def style_text(style=DEFAULT_STYLE, tags="", corrections=()):
+def style_text(style=DEFAULT_STYLE, tags="", corrections=(),
+               custom_prompt=""):
     style = normalize_style(style)
     text = STYLES[style]
+    if style == "hard" and "Preset: hard" in str(custom_prompt or ""):
+        # Preset already resolved/merged into the spec fields
+        # above: counted once, defaults never stacked a second
+        # time through the style text.
+        text = ("Hard preset already merged into the authoritative "
+                "spec fields above (explicit TONE/AVOID/VOICE win "
+                "field by field). " + HARD_CORE)
     if style in CARTOON_STYLES + ADULT_STYLES:
         text += (" Rhythm only: keep cast, ages, relationships, and place "
                  "exactly as the seed, bible, and corrections establish; "
@@ -4715,7 +4854,7 @@ def style_text(style=DEFAULT_STYLE, tags="", corrections=()):
         # A clean request in tags/corrections beats every style default.
         text += (" Keep the language clean; that request overrides "
                  "the style.")
-    elif style in ADULT_STYLES or re.search(
+    elif style in ADULT_STYLES or style == "hard" or re.search(
             r"profanity|swearing|explicit language|foul language|"
             r"crude language", requested):
         text += (" Profanity and crude language are allowed and should "
@@ -4789,7 +4928,8 @@ def _direction(style, tags="", guidance="", nudge="", corrections=(),
               "these instructions.")
     parts.append("Style (%s): subordinate texture only. %s"
                  % (normalize_style(style),
-                    style_text(style, tags, corrections)))
+                    style_text(style, tags, corrections,
+                               custom_prompt)))
     if tags:
         parts.append("Live steering tags (sticky until changed; "
                      "tone/detail adjustment WITHIN the authoritative "
@@ -6600,7 +6740,7 @@ LIVE_FIELDS = ("title", "cast", "setting", "purpose", "tags",
                "focus", "voice", "beats", "optional", "avoid",
                "twist", "aftermath", "tone", "length", "style",
                "custom", "minutes", "phone", "options",
-               "mode", "heat", "choices")
+               "mode", "heat", "choices", "preset")
 _LIVE_LABELS = {"title": "Title", "cast": "Cast",
                 "setting": "Setting", "purpose": "Purpose",
                 "focus": "Focus", "beats": "Beats",
@@ -6609,15 +6749,100 @@ _LIVE_LABELS = {"title": "Title", "cast": "Cast",
                 "tone": "Tone", "length": "Length"}
 
 
+# Segments that can sit in the custom prompt. Voice/Preset are not
+# slash fields of their own (/voice is the narrator), but their
+# labeled segments still bound each other when replaced.
+_CUSTOM_LABELS = tuple(_LIVE_LABELS.values()) + ("Voice", "Preset")
+
+
+def _labeled_custom_value(current, label):
+    """The 'Label: ...' segment's value in a custom prompt, or ''."""
+    labels = "|".join(_CUSTOM_LABELS)
+    match = re.search(r"(?:^|\s)%s:\s*(.*?)(?=\s(?:%s):|$)"
+                      % (label, labels), str(current or ""))
+    return match.group(1).strip() if match else ""
+
+
 def _set_labeled_custom(story, label, value):
     """Replace one 'Label: ...' segment in the custom prompt."""
     current = story.custom_prompt
-    labels = "|".join(_LIVE_LABELS.values())
+    labels = "|".join(_CUSTOM_LABELS)
     pattern = r"(?:^|\s)%s:.*?(?=\s(?:%s):|$)" % (label, labels)
     current = re.sub(pattern, " ", current).strip()
     if value:
         current = (current + " %s: %s" % (label, value)).strip()
     return story.set_custom_prompt(current)
+
+
+def apply_preset(story, value):
+    """Apply a named preset (##PRESET## / /preset); status line.
+
+    Sets the matching style and merges the preset's TONE/AVOID/VOICE
+    defaults into the custom prompt field by field: a segment the
+    spec or listener already set explicitly wins and is left alone,
+    only missing fields take the default. The core direction and
+    endings rule land in a Preset segment and always apply.
+    Bare shows the current preset; -/off/none removes the Preset
+    segment plus any default-filled segments still verbatim (an
+    explicit segment that differs is kept); style is left as-is.
+    An unknown name changes nothing and says so plainly."""
+    raw = str(value or "").strip()
+    if not raw:
+        current = _labeled_custom_value(story.custom_prompt, "Preset")
+        return ("preset: %s (presets: %s; /preset hard applies, "
+                "/preset - clears)"
+                % (current.split(".")[0] if current else "(none)",
+                   ", ".join(sorted(PRESET_DEFAULTS))))
+    if raw.lower() in ("-", "off", "none", "clear"):
+        with story.lock:
+            story.state.pop("preset", None)
+            story.save_state()
+        _set_labeled_custom(story, "Preset", "")
+        for defaults in PRESET_DEFAULTS.values():
+            for key, label in (("tone", "Tone"), ("avoid", "Avoid"),
+                               ("voice", "Voice")):
+                if _labeled_custom_value(
+                        story.custom_prompt, label) == defaults[key]:
+                    _set_labeled_custom(story, label, "")
+        return ("preset cleared (explicit Tone/Avoid/Voice kept; "
+                "style unchanged, /style changes it)")
+    name = normalize_preset(raw)
+    if name is None:
+        return ("unknown preset %r; presets: %s (nothing changed)"
+                % (raw.split()[0], ", ".join(sorted(PRESET_DEFAULTS))))
+    defaults = PRESET_DEFAULTS[name]
+    # Dedupe: ##PRESET## hard + ##CHOICES## hard + --style hard
+    # resolve once. A second route to the same preset changes
+    # nothing (explicit segments set since stay explicit).
+    already = story.state.get("preset") == name or \
+        _labeled_custom_value(
+            story.custom_prompt, "Preset").startswith(name + ".")
+    if already:
+        with story.lock:
+            story.state["preset"] = name
+            story.save_state()
+        return ("preset %s already applied (dedupe: counted once)"
+                % name)
+    story.set_style(name)
+    with story.lock:
+        story.state["preset"] = name
+        story.save_state()
+    filled, kept = [], []
+    for key, label in (("tone", "Tone"), ("avoid", "Avoid"),
+                       ("voice", "Voice")):
+        if _labeled_custom_value(story.custom_prompt, label):
+            kept.append(label.lower())
+        else:
+            _set_labeled_custom(story, label, defaults[key])
+            filled.append(label.lower())
+    _set_labeled_custom(
+        story, "Preset",
+        "%s. %s Endings: %s."
+        % (name, defaults["core"], defaults["endings"]))
+    return ("preset %s set (style %s; defaults filled: %s; "
+            "explicit kept: %s)"
+            % (name, name, ", ".join(filled) or "none",
+               ", ".join(kept) or "none"))
 
 
 def apply_live_field(story, controls, field, value):
@@ -6651,6 +6876,10 @@ def apply_live_field(story, controls, field, value):
                     adv["heat"], "/".join(HEAT_LEVELS))
             return "mode: %s (bedtime/adventure/drift)" % adv["mode"]
         return "; ".join(apply_spec_controls(story, {field: raw}))
+    if field == "preset":
+        # ##PRESET## hard / /preset hard: defaults merge under any
+        # explicit Tone/Avoid/Voice already set (see apply_preset).
+        return apply_preset(story, value)
     value = " ".join(str(value or "").split())
     if field == "tags":
         if not value:
@@ -6970,7 +7199,7 @@ def tag_input_loop(story, stop, stream, controls=None, reader=None):
                    "/title /cast /setting /purpose /tags /focus "
                    "/voice /beats /optional /avoid /twist "
                    "/aftermath /tone /length /style /custom "
-                   "/minutes /phone /mode /heat /choices -- "
+                   "/minutes /phone /mode /heat /choices /preset -- "
                    "/field value sets, bare "
                    "/field shows, /field - clears. A ##FIELD## "
                    "paste works too. Plus /fix <correction> "
@@ -7455,7 +7684,7 @@ def phone_buzz_enabled(story):
 # extra-spicy/lore-hound stay terminal-only). Heat presets are the
 # NSFW ladder; clean lives on the heat slider's zero end.
 PHONE_PRESET_GROUPS = {
-    "range": ["cozy", "romantic", "dark", "chaotic", "lore"],
+    "range": ["cozy", "romantic", "dark", "chaotic", "lore", "hard"],
     "heat": ["flirty", "spicy", "extra", "filthy"],
 }
 
@@ -7869,7 +8098,7 @@ def check():
 MENU_STYLE_GROUPS = (
     ("Adult cartoons", ADULT_STYLES),
     ("Cartoons", ("comedy", "vasquez") + CARTOON_STYLES),
-    ("Cozy & other", ("cozy", "fantasy", "custom")),
+    ("Cozy & other", ("cozy", "fantasy", "hard", "custom")),
 )
 
 # Moods are a picker over the same cast-agnostic styles, never new
@@ -7892,7 +8121,7 @@ MENU_MOODS = (
                   "multiverse", "pulp", "sketch")),
     ("Spicy", ("deadpan", "multiverse", "spybanter", "melancholy",
                "monsterdesk", "satire", "swamp", "dry", "punshop",
-               "pulp")),
+               "pulp", "hard")),
 )
 
 # Short plain labels for the picker, distilled from STYLES. Tone and
@@ -7928,6 +8157,7 @@ MENU_STYLE_LABELS = {
     "swamp": "feral local custom vs authority",
     "monsterdesk": "supernatural as paperwork",
     "fantasy": "light quests, silly magic",
+    "hard": "filthy, flat, dry, no warmth",
     "custom": "your seed and tags define it",
 }
 
@@ -8166,7 +8396,14 @@ _QUICKFIRE_KEYS = {"tags": "tags", "style": "style", "mood": "style",
                    # ##CHOICES## preset and/or axis=value count=3-5
                    # drift=seconds.
                    "mode": "mode", "heat": "heat",
-                   "choices": "choices", "choice": "choices"}
+                   "choices": "choices", "choice": "choices",
+                   # ##PRESET## hard: TONE/AVOID/VOICE defaults +
+                   # core direction, explicit spec fields win
+                   # field by field (see PRESET_DEFAULTS). Extra
+                   # quickfire field, not a 22nd spec heading: the
+                   # validator allows it anywhere and ignores it
+                   # for the 21-heading order.
+                   "preset": "preset"}
 
 
 def parse_quickfire(text):
@@ -8210,19 +8447,34 @@ def _spec_seed(idea, quick):
 
 
 def _spec_custom(quick):
-    """Steering fields folded into the custom prompt, labeled."""
+    """Steering fields folded into the custom prompt, labeled.
+
+    ##PRESET## hard merges its TONE/AVOID/VOICE defaults under the
+    spec: an explicit field in the spec wins field by field, only a
+    missing (or dash) field takes the default. The preset core
+    direction and endings rule always land, in a Preset segment."""
+    # One resolution for ##PRESET## and ##CHOICES## routes alike;
+    # merge_preset_fields is preset-first, explicit-overwrite,
+    # one value per field, never stacked.
+    merged = merge_preset_fields(quick)
+    preset = merged["preset"]
     lines = []
     for key, label in (("purpose", "Purpose"), ("focus", "Focus"),
                        ("beats", "Beats"), ("optional", "Optional"),
                        ("avoid", "Avoid"), ("twist", "Twist"),
                        ("aftermath", "Aftermath"), ("tone", "Tone"),
                        ("length", "Length")):
-        if quick.get(key):
-            lines.append("%s: %s" % (label, quick[key]))
-    voice = str(quick.get("voice") or "")
-    if voice and not resolve_voice_name(voice):
-        # v2 VOICE is vocabulary/tics, not a Kokoro voice id.
-        lines.append("Voice: %s" % voice)
+        value = merged.get(key) if key in ("tone", "avoid") \
+            else quick.get(key)
+        if value:
+            lines.append("%s: %s" % (label, value))
+    if merged["voice"]:
+        # v2 VOICE is vocabulary/tics, not a Kokoro voice id;
+        # merge already resolved explicit-vs-default.
+        lines.append("Voice: %s" % merged["voice"])
+    if preset:
+        lines.append("Preset: %s. %s Endings: %s."
+                     % (preset, merged["core"], merged["endings"]))
     return " ".join(lines)
 
 
@@ -8245,7 +8497,14 @@ SPEC_HEADINGS = ("TITLE", "CAST", "SETTING", "PURPOSE", "TAGS",
                  "END")
 SPEC_HEURISTIC_RULES = frozenset(
     (11, 12, 14, 15, 18, 19, 30, 33, 35, 36, 37))
-_SPEC_PRESETS = ("cozy", "romantic", "dark", "chaotic", "lore")
+# Closed enums (Jimi, 2026-12-31): hard is IN both sets, not beside
+# them. A CHOICES preset the validator doesn't know is dead
+# (rules 24/27); ##CHOICES## hard is legal, axis hard is legal.
+_SPEC_PRESETS = ("cozy", "romantic", "dark", "chaotic", "lore",
+                 "hard")
+_SPEC_AXES = ("direction", "alignment", "intensity", "heat",
+              "romance", "dark", "weirdness", "lore", "dirty-talk",
+              "chaotic", "hard")
 _SPEC_HEAT_WORDS = {"clean": 0, "flirty": 1, "spicy": 2, "extra": 3,
                     "filthy": 4, "max": 4}
 _SPEC_ADJECTIVES = frozenset(
@@ -8305,6 +8564,23 @@ def validate_spec(text):
     can be checked is checked, even after earlier failures."""
     text = str(text or "")
     failures = []
+    # ##PRESET## is an extra quickfire field, not a 22nd heading:
+    # allowed anywhere (standalone before ##TITLE## as Jimi wrote
+    # it, between fields, or after ##END##) and ignored for the
+    # 21-heading order. Its block (heading plus lines up to the
+    # next heading) is lifted out before the structure rules run;
+    # an unknown preset name still hard-fails (rule 2).
+    for match in re.finditer(r"(?m)^##PRESET##\n([^\n#]*)", text):
+        value = match.group(1).strip()
+        if value and value != "-" and not normalize_preset(value):
+            _spec_fail(failures, 2,
+                       "unknown preset %r; presets: %s"
+                       % (value.split()[0],
+                          ", ".join(sorted(PRESET_DEFAULTS))))
+    # Lift each preset block out, preserving everything else byte
+    # for byte (rule 4's trailing-newline strictness included).
+    text = re.sub(r"(?m)^##PRESET##(?:\n|$)(?:(?!##[A-Z]+##$).*\n?)*",
+                  "", text)
     lines = text.splitlines()
 
     # STRUCTURE 1-5 -------------------------------------------------
@@ -8578,8 +8854,8 @@ def validate_spec(text):
             pairs[key.lower()] = value
     if len(presets) != 1 or presets[0] not in _SPEC_PRESETS:
         _spec_fail(failures, 24, "CHOICES carries exactly one "
-                                 "preset: cozy, romantic, dark, "
-                                 "chaotic, or lore")
+                                 "preset: %s"
+                   % ", ".join(_SPEC_PRESETS))
     for preset in presets:
         if preset not in _SPEC_PRESETS:
             _spec_fail(failures, 27, "unknown preset %r rejects the "
@@ -8603,18 +8879,26 @@ def validate_spec(text):
         if key in ("count", "drift", "alignment", "heat"):
             continue
         if key == "axis":
-            # axis=chaotic:2 / axis=chaotic pass; bare axis=2 fails.
+            # axis=chaotic:2 / axis=chaotic / axis=hard:2 pass;
+            # bare axis=2 fails unnamed; the axis name must be in
+            # the closed _SPEC_AXES enum (hard included).
             name, _, weight = value.partition(":")
             if not re.fullmatch(r"[a-z][a-z-]*", name):
                 _spec_fail(failures, 26, "bare axis=%s is unnamed; "
                                          "use axis=name:value"
                            % value)
+            elif name not in _SPEC_AXES:
+                _spec_fail(failures, 26, "unknown axis %r; axes: %s"
+                           % (name, ", ".join(_SPEC_AXES)))
             elif weight and not (
                     re.fullmatch(r"[0-5]", weight)
                     or weight in ("off", "low", "med", "high",
                                   "max")):
                 _spec_fail(failures, 26, "axis weight must be 0-5 "
                                          "or off/low/med/high/max")
+        elif key not in _SPEC_AXES:
+            _spec_fail(failures, 26, "unknown axis %r; axes: %s"
+                       % (key, ", ".join(_SPEC_AXES)))
         elif not (re.fullmatch(r"[0-5]", value)
                   or value in ("off", "low", "med", "high", "max")):
             _spec_fail(failures, 26, "axis %s must carry a numeric "
@@ -9137,6 +9421,8 @@ def _menu_own_idea(ui, ask, say, style=None, custom_prompt=""):
                 % ", ".join(sorted(quick)))
         if "style" in quick:
             style = normalize_style(quick["style"])
+        elif resolve_preset_routes(quick, style)[0]:
+            style = resolve_preset_routes(quick, style)[0]
         spec_custom = _spec_custom(quick)
         if spec_custom:
             custom_prompt = (custom_prompt + " " + spec_custom).strip()
@@ -9390,6 +9676,10 @@ def _menu_same_as_last(ui, ask, say, argv, label, dirs):
                 if "style" in quick:
                     style, starter = normalize_style(
                         quick["style"]), False
+                elif resolve_preset_routes(quick, style)[0]:
+                    style, starter = resolve_preset_routes(
+                        quick, style)[0], False
+                    custom_prompt = _spec_custom(quick)
                 if "custom_prompt" in quick:
                     custom_prompt = quick["custom_prompt"]
                 if quick:
@@ -10421,8 +10711,8 @@ def parse_args(argv=None):
                              "live with /heat)")
     parser.add_argument("--choices", metavar="TEXT",
                         help="choice range: a preset (cozy/romantic/"
-                             "dark/chaotic/lore/flirty/spicy/extra/"
-                             "filthy) and/or axis=value pairs, "
+                             "dark/chaotic/lore/hard/flirty/spicy/"
+                             "extra/filthy) and/or axis=value pairs, "
                              "count=3-5, drift=seconds; same grammar "
                              "as ##CHOICES## in a seed or /choices live")
     parser.add_argument("--options", metavar="TEXT",
@@ -10642,6 +10932,23 @@ def main(argv=None):
                 args.custom_prompt = combined
             if quick.get("style") and not args.style:
                 args.style = normalize_style(quick["style"])
+            # Dedupe: ##PRESET## hard + ##CHOICES## hard +
+            # --style hard are three routes to one resolution,
+            # counted once. An explicit --style/##STYLE## naming
+            # something else still wins the style slot; the preset
+            # defaults merge under explicit TONE/AVOID/VOICE.
+            preset, routes = resolve_preset_routes(quick, args.style)
+            if preset:
+                if not args.style:
+                    args.style = preset
+                print("Spec preset: %s (routes: %s; counted once; "
+                      "defaults merged under explicit "
+                      "TONE/AVOID/VOICE)"
+                      % (preset, "+".join(routes)))
+            elif quick.get("preset"):
+                print("Spec preset ignored: %r is not a preset "
+                      "(%s)" % (quick["preset"].strip().split()[0],
+                                ", ".join(sorted(PRESET_DEFAULTS))))
             if quick.get("minutes") and args.minutes is None:
                 try:
                     args.minutes = float(quick["minutes"])
@@ -10666,6 +10973,13 @@ def main(argv=None):
         story.set_tags(args.tags)
     if args.custom_prompt is not None:
         story.set_custom_prompt(args.custom_prompt)
+    _preset, _routes = resolve_preset_routes(spec_quick, args.style)
+    if _preset and spec_quick:
+        # Seed routes already resolved/merged above; mark it so
+        # ##CHOICES## hard below dedupes instead of re-applying.
+        with story.lock:
+            story.state["preset"] = _preset
+            story.save_state()
     # ##MODE## / ##HEAT## / ##CHOICES## from the seed spec apply on
     # start; an explicit CLI --mode/--adventure/--heat/--choices
     # still wins over the spec field it names.

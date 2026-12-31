@@ -1595,7 +1595,7 @@ class MenuTests(unittest.TestCase):
         mood_styles = {s for _, group in bed.MENU_MOODS for s in group}
         self.assertEqual(mood_styles, set(bed.STYLES))  # nothing hidden
         self.assertTrue(set(dict(bed.MENU_MOODS)["Spicy"])
-                        <= set(bed.ADULT_STYLES))
+                        <= set(bed.ADULT_STYLES) | {"hard"})
         self.assertEqual(set(bed.MENU_STYLE_LABELS), set(bed.STYLES))
         for label in bed.MENU_STYLE_LABELS.values():
             self.assertTrue(label)
@@ -4031,7 +4031,7 @@ class PhoneAdventureTests(unittest.TestCase):
                              "kind to wicked")
             self.assertEqual(data["preset_groups"]["range"],
                              ["cozy", "romantic", "dark", "chaotic",
-                              "lore"])
+                              "lore", "hard"])
             self.assertEqual(data["preset_groups"]["heat"],
                              ["flirty", "spicy", "extra", "filthy"])
             self.assertIn("dark", data["presets"])
@@ -4636,6 +4636,173 @@ class SteeringEchoTests(unittest.TestCase):
                       prompt)
         self.assertIn("silent direction, never quoted", prompt)
 
+
+
+class PresetHardTests(unittest.TestCase):
+    """Dec 31 2026: ##PRESET## hard. Jimi's ship conditions: hard
+    IN the closed CHOICES preset/axis enums (not beside them);
+    merge preset-first, explicit TONE/AVOID/VOICE overwrite field
+    by field, never stacked; ##PRESET## + ##CHOICES## hard +
+    --style hard dedupe to one resolution; preset sets
+    TONE/AVOID/VOICE only (no HEAT/MODE/LENGTH/MINUTES/count/
+    drift/axis); validator hard alone PASS, hard+romantic FAIL 24;
+    golden seed still passes."""
+
+    def make_story(self, td):
+        story = bed.Story(Path(td) / "s",
+                          {"seed": "seed", "spoken_chars": 0}, "")
+        story.dir.mkdir(parents=True)
+        story.story_path.touch()
+        story.save_state()
+        return story
+
+    def test_closed_enums_include_hard(self):
+        self.assertIn("hard", bed._SPEC_PRESETS)
+        self.assertIn("hard", bed._SPEC_AXES)
+        self.assertIn("hard", bed.CHOICE_PRESETS)
+        self.assertIn("hard", bed.STYLES)
+        self.assertEqual(
+            bed.parse_args(["--style", "hard"]).style, "hard")
+
+    def test_merge_preset_first_explicit_overwrites(self):
+        merged = bed.merge_preset_fields({"preset": "hard"})
+        self.assertEqual(merged["tone"], bed.HARD_TONE)
+        self.assertEqual(merged["avoid"], bed.HARD_AVOID)
+        self.assertEqual(merged["voice"], bed.HARD_VOICE)
+        merged = bed.merge_preset_fields({
+            "preset": "hard", "tone": "Explicit tone wins.",
+            "voice": "plain words only"})
+        self.assertEqual(merged["tone"], "Explicit tone wins.")
+        self.assertEqual(merged["voice"], "plain words only")
+        self.assertEqual(merged["avoid"], bed.HARD_AVOID)
+        # Never stacked: default text absent where explicit won.
+        custom = bed._spec_custom({
+            "preset": "hard", "tone": "Explicit tone wins.",
+            "avoid": "explicit avoid", "voice": "plain words"})
+        self.assertNotIn(bed.HARD_TONE, custom)
+        self.assertNotIn(bed.HARD_AVOID, custom)
+        self.assertNotIn(bed.HARD_VOICE, custom)
+        self.assertIn("Tone: Explicit tone wins.", custom)
+        self.assertIn("Preset: hard.", custom)
+        self.assertIn("never becomes articulate", custom)
+
+    def test_dedupe_three_routes_count_once(self):
+        quick = {"preset": "hard",
+                 "choices": "hard count=4 drift=40"}
+        name, routes = bed.resolve_preset_routes(quick, "hard")
+        self.assertEqual(name, "hard")
+        self.assertEqual(routes, ["preset", "choices", "style"])
+        custom = bed._spec_custom(quick)
+        self.assertEqual(custom.count(bed.HARD_TONE), 1)
+        self.assertEqual(custom.count("Preset: hard."), 1)
+        with tempfile.TemporaryDirectory() as td:
+            story = self.make_story(td)
+            story.set_custom_prompt(custom)
+            story.set_style("hard")
+            out = bed.apply_preset(story, "hard")
+            self.assertIn("dedupe: counted once", out)
+            out = bed.parse_choices_command(
+                story, "hard count=4 drift=40")
+            self.assertIn("preset=hard", out)
+            self.assertEqual(story.custom_prompt.count(
+                bed.HARD_TONE), 1)
+            self.assertEqual(story.custom_prompt.count(
+                "Preset: hard."), 1)
+
+    def test_preset_sets_tone_avoid_voice_only(self):
+        with tempfile.TemporaryDirectory() as td:
+            story = self.make_story(td)
+            before = bed.adventure_state(story)
+            snapshot = (before["mode"], before["heat"],
+                        before["choice_count"],
+                        before["drift_timeout"],
+                        dict(before["axes"]))
+            out = bed.apply_live_field(story, None, "preset", "hard")
+            self.assertIn("preset hard set", out)
+            self.assertEqual(story.style, "hard")
+            for text in (bed.HARD_TONE, bed.HARD_AVOID,
+                         bed.HARD_VOICE, "Preset: hard."):
+                self.assertIn(text, story.custom_prompt)
+            after = bed.adventure_state(story)
+            self.assertEqual(
+                (after["mode"], after["heat"],
+                 after["choice_count"], after["drift_timeout"],
+                 after["axes"]),
+                (snapshot[0], snapshot[1], snapshot[2],
+                 snapshot[3], snapshot[4]))
+            self.assertNotIn("hard", after["axes"])
+            # CHOICES hard alone: same, no heat/axis side effects.
+            story2 = self.make_story(td + "b")
+            bed.parse_choices_command(story2, "hard")
+            adv = bed.adventure_state(story2)
+            self.assertEqual(adv["heat"], "clean")
+            self.assertNotIn("hard", adv["axes"])
+            self.assertIn(bed.HARD_TONE, story2.custom_prompt)
+
+    def test_live_explicit_overwrites_and_clear(self):
+        with tempfile.TemporaryDirectory() as td:
+            story = self.make_story(td)
+            bed.apply_live_field(story, None, "tone",
+                                 "Explicit tone wins.")
+            out = bed.apply_live_field(story, None, "preset", "hard")
+            self.assertIn("explicit kept: tone", out)
+            self.assertIn("Tone: Explicit tone wins.",
+                          story.custom_prompt)
+            self.assertNotIn(bed.HARD_TONE, story.custom_prompt)
+            # Explicit after preset replaces, never stacks.
+            bed.apply_live_field(story, None, "avoid",
+                                 "explicit avoid")
+            self.assertNotIn(bed.HARD_AVOID, story.custom_prompt)
+            out = bed.apply_live_field(story, None, "preset", "-")
+            self.assertIn("preset cleared", out)
+            self.assertNotIn("Preset: hard.", story.custom_prompt)
+            self.assertIn("Tone: Explicit tone wins.",
+                          story.custom_prompt)
+            self.assertIn("unknown preset",
+                          bed.apply_preset(story, "sofa"))
+
+    def test_validator_hard_cases_and_golden(self):
+        golden = SpecValidatorTests.PASSING
+        self.assertEqual(bed.validate_spec(golden), [])
+        hard_alone = golden.replace(
+            "cozy count=4 drift=40 alignment=off axis=chaotic:2",
+            "hard count=4 drift=40 alignment=off axis=hard:2")
+        self.assertEqual(bed.validate_spec(hard_alone), [])
+        hard_pair = golden.replace(
+            "cozy count=4 drift=40 alignment=off axis=chaotic:2",
+            "hard count=4 drift=40 alignment=off hard=2")
+        self.assertEqual(bed.validate_spec(hard_pair), [])
+        both = golden.replace(
+            "cozy count=4 drift=40 alignment=off axis=chaotic:2",
+            "hard romantic count=4 drift=40 alignment=off")
+        rules = [r for r, _m in bed.validate_spec(both)]
+        self.assertIn(24, rules)
+        self.assertNotIn(27, rules)  # both known; count is the miss
+        # ##PRESET## block anywhere: before TITLE, between fields,
+        # after END -- 21-heading order untouched.
+        for text in ("##PRESET##\nhard\n" + golden,
+                     golden.replace("##TONE##",
+                                    "##PRESET##\nhard\n##TONE##"),
+                     golden + "\n##PRESET##\nhard"):
+            self.assertEqual(bed.validate_spec(text), [])
+        unknown = "##PRESET##\nsofa\n" + golden
+        self.assertIn(2, [r for r, _m in
+                          bed.validate_spec(unknown)])
+        unknown_axis = golden.replace("axis=chaotic:2",
+                                      "axis=sofa:2")
+        self.assertIn(26, [r for r, _m in
+                           bed.validate_spec(unknown_axis)])
+
+    def test_quickfire_preset_and_style_text(self):
+        idea, quick = bed.parse_quickfire(
+            "a sofa ##PRESET## hard ##TAGS## sofa, lamp")
+        self.assertEqual(quick["preset"].strip(), "hard")
+        self.assertIn("Filthy, flat, dry", bed.style_text("hard"))
+        self.assertIn("butterflies", bed.style_text("hard"))
+        merged = bed.style_text(
+            "hard", custom_prompt=bed._spec_custom(
+                {"preset": "hard"}))
+        self.assertNotIn(bed.HARD_TONE, merged)  # counted once
 
 
 class SpecValidatorTests(unittest.TestCase):
