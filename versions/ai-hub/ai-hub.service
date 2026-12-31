@@ -1,0 +1,20 @@
+# ai-hub systemd USER unit (phase 2 prep, 2026-12-30).
+# Install steps are in README.md - nothing here runs until Jimi
+# copies it to ~/.config/systemd/user/ and enables it.
+[Unit]
+Description=MiTSUMi ai-hub (localhost only; Tailscale Serve for phone)
+After=network.target
+
+[Service]
+Type=simple
+# Adjust if ai-hub lives elsewhere; ~/.local/bin is the deck default.
+ExecStart=%h/.local/bin/ai-hub --port 8766
+Restart=on-failure
+RestartSec=3
+# Optional defense in depth - uncomment and set a real token, then
+# clients send X-Hub-Token. Never commit a filled-in token.
+# Environment=AI_HUB_TOKEN=change-me
+Environment=AI_HUB_ROOT=%h/ai/hub
+
+[Install]
+WantedBy=default.target

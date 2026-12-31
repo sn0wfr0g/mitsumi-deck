@@ -28,12 +28,52 @@ def fake_status():
             "vram": None, "build": hub_mod.BUILD, "time": "t"}
 
 
+def make_roots(tmp):
+    """Invented fixture roots: lantern/mist only, no personal content."""
+    import pathlib
+    base = pathlib.Path(tmp)
+    for d in ("prompts", "bedtime", "characters", "tags", "presets"):
+        (base / d).mkdir(parents=True, exist_ok=True)
+    (base / "prompts" / "p1.json").write_text(json.dumps(
+        {"result": {"title": "Lantern Prompt"}, "body": "secret prose"}))
+    story = base / "bedtime" / "20261230-lantern"
+    story.mkdir()
+    (story / "state.json").write_text(json.dumps({
+        "title": "Lantern Story", "shelf": "draft",
+        "adventure": {"mode": "adventure", "heat": "spicy",
+                      "pending": {"choices": ["open the gate"],
+                                  "decision_id": "1-x"},
+                      "choice_log": [{"pick": "knock"}],
+                      "isolated": "Mara"},
+        "characters": {"Mara": {}}}))
+    (base / "characters" / "mara.json").write_text(
+        json.dumps({"name": "Mara"}))
+    (base / "tags" / "lantern.json").write_text(json.dumps(
+        {"name": "lantern", "meaning": "a brass lantern",
+         "category": "setting", "aliases": ["lamp"], "weight": 2}))
+    (base / "tags" / "broken.json").write_text("not json")
+    (base / "presets" / "cozy.json").write_text(
+        json.dumps({"name": "cozy"}))
+    (base / "bedtime" / "preferences.json").write_text(json.dumps(
+        {"voice_blends": {"warm": "af_heart"}}))
+    return hub_mod.Roots(
+        prompts=str(base / "prompts"), bedtime=str(base / "bedtime"),
+        characters=str(base / "characters"), tags=str(base / "tags"),
+        presets=str(base / "presets"),
+        prefs_file=str(base / "bedtime" / "preferences.json"))
+
+
 class HubServer:
     def __enter__(self):
         self.tmp = tempfile.TemporaryDirectory()
-        hub = hub_mod.Hub(root=self.tmp.name, token="test-token",
-                          probe_fn=fake_status,
-                          tools_fn=lambda: {"tools": {}, "ok": True})
+        hub = hub_mod.Hub(
+            root=self.tmp.name, token="test-token",
+            probe_fn=fake_status,
+            tools_fn=lambda: {"tools": {}, "ok": True},
+            roots=make_roots(self.tmp.name),
+            lights_fn=lambda payload: hub_mod.lights_command(
+                payload, which=lambda n: "/bin/ai-lights",
+                run=lambda argv: (0, "ok " + " ".join(argv[1:]))))
         self.server = ThreadingHTTPServer(
             ("127.0.0.1", 0), hub_mod.make_handler(hub))
         self.port = self.server.server_address[1]
@@ -74,6 +114,38 @@ class HttpTests(unittest.TestCase):
             code, body = s.request("/sw.js", token=None)
             self.assertIn("never cache API", body)
 
+    def test_webui_sections_and_token_handling(self):
+        with HubServer() as s:
+            code, body = s.request("/", token=None)
+            self.assertEqual(code, 200)
+            # Big PLAY card first: adventure + pending choices, with the
+            # honest note that picks live on ai-bedtime's phone server.
+            for marker in ('id="play-card"', 'id="adventure"',
+                           'id="choices"', 'id="phone-link"',
+                           "/api/adventure", "ai-bedtime phone"):
+                self.assertIn(marker, body)
+            # Fun sections: library counts, tags, lights, status/tools.
+            for marker in ('id="library-card"', "/api/library",
+                           'id="tags-card"', "/api/tags",
+                           'id="lights-card"', "/api/lights",
+                           'data-lights="on"', 'data-lights="off"',
+                           'data-lights="toggle"', 'id="brightness"',
+                           'id="status-card"', "/api/status",
+                           'id="tools-card"', "/api/tools"):
+                self.assertIn(marker, body)
+            # Phone-first big tap targets, hot-pink/teal dark.
+            self.assertIn("min-height:68px", body)
+            self.assertIn("#ff2e9a", body)
+            self.assertIn("#19e3d2", body)
+            # Token: sessionStorage + header, never persistent storage.
+            self.assertIn("sessionStorage", body)
+            self.assertIn("X-Hub-Token", body)
+            self.assertNotIn("localStorage", body)
+            # Zero external assets.
+            self.assertNotIn('src="http', body)
+            self.assertNotIn('href="http', body)
+            self.assertNotIn("@import", body)
+
     def test_api_requires_token(self):
         with HubServer() as s:
             code, _ = s.request("/api/status", token=None)
@@ -112,6 +184,52 @@ class HttpTests(unittest.TestCase):
             self.assertEqual(code, 400)
             code, _ = s.request("/api/events?limit=abc")
             self.assertEqual(code, 400)
+
+    def test_phase2_endpoints_token_gated_and_read_only(self):
+        with HubServer() as s:
+            for path in ("/api/library", "/api/tags", "/api/adventure"):
+                code, _ = s.request(path, token=None)
+                self.assertEqual(code, 401, path)
+            code, _ = s.request("/api/lights", method="POST",
+                                body={"command": "on"}, token=None)
+            self.assertEqual(code, 401)
+
+            code, body = s.request("/api/library")
+            data = json.loads(body)
+            self.assertEqual(data["counts"]["story"], 1)
+            self.assertEqual(data["counts"]["prompt"], 1)
+            self.assertEqual(data["counts"]["blend"], 1)
+            self.assertNotIn("secret prose", body)  # index, no bodies
+
+            code, body = s.request("/api/tags")
+            data = json.loads(body)
+            names = {t["name"]: t for t in data["tags"]}
+            self.assertEqual(names["lantern"]["meaning"],
+                             "a brass lantern")
+            self.assertIsNotNone(names["broken"]["corrupt"])
+
+            code, body = s.request("/api/adventure")
+            data = json.loads(body)
+            self.assertEqual(data["story"], "Lantern Story")
+            self.assertEqual(data["mode"], "adventure")
+            self.assertEqual(data["pending"]["decision_id"], "1-x")
+            self.assertEqual(data["choice_log_count"], 1)
+            self.assertEqual(data["isolated"], "Mara")
+
+    def test_lights_delegation_and_whitelist(self):
+        with HubServer() as s:
+            code, body = s.request("/api/lights", method="POST",
+                                   body={"command": "scene",
+                                         "value": "bedtime"})
+            self.assertEqual(code, 200)
+            self.assertEqual(json.loads(body)["command"],
+                             ["scene", "bedtime"])
+            for bad in ({"command": "setup"}, {"command": "menu"},
+                        {"command": "brightness", "value": 900},
+                        {"command": "color", "value": "x; rm -rf"},
+                        {"command": "nope"}):
+                code, _ = s.request("/api/lights", method="POST", body=bad)
+                self.assertEqual(code, 400, bad)
 
     def test_unknown_route_404(self):
         with HubServer() as s:
@@ -167,6 +285,21 @@ class UnitTests(unittest.TestCase):
         self.assertFalse(hub.authorized({"X-Hub-Token": "sekre"}))
         open_hub = hub_mod.Hub(root=tempfile.mkdtemp(), token="")
         self.assertTrue(open_hub.authorized({}))
+
+    def test_missing_roots_and_lights_missing_plain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            roots = hub_mod.Roots(
+                prompts=tmp + "/nope", bedtime=tmp + "/nope",
+                characters=tmp + "/nope", tags=tmp + "/nope",
+                presets=tmp + "/nope", prefs_file=tmp + "/nope.json")
+            self.assertEqual(hub_mod.library_index(roots)["items"], [])
+            self.assertEqual(hub_mod.tags_index(roots)["count"], 0)
+            self.assertIsNone(
+                hub_mod.adventure_state_view(roots)["story"])
+        code, result = hub_mod.lights_command(
+            {"command": "on"}, which=lambda n: None)
+        self.assertEqual(code, 503)
+        self.assertEqual(result["state"], "missing")
 
     def test_self_check_and_manifest_cli(self):
         with tempfile.TemporaryDirectory() as tmp:

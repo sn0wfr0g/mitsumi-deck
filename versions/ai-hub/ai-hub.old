@@ -1,0 +1,768 @@
+#!/usr/bin/env python3
+# ai-hub - the MiTSUMi ecosystem backbone (skeleton, 2026-12-30).
+#
+# One small always-on service on selekta; everything else is a client.
+# Tools keep working standalone; the hub is additive. Design:
+# ~/workspace/local-ai/ecosystem-deep-dive-2026-12-30.md
+#
+#   * Binds 127.0.0.1 ONLY. Phone access goes through Tailscale Serve
+#     (tailnet-only HTTPS), NEVER Funnel (public internet). See README.
+#   * Optional token auth: set AI_HUB_TOKEN; clients send it as
+#     X-Hub-Token (or Authorization: Bearer). Constant-time compare.
+#   * GET  /              PWA shell (single file, no external assets)
+#     GET  /manifest.webmanifest, /sw.js   installability
+#     GET  /api/status    probed services, parallel, down/? never guessed
+#     GET  /api/manifest  hub name/build/capabilities
+#     GET  /api/tools     ai-* handshake: build/stale/missing, plainly
+#     POST /api/events    append to JSONL event log (~/ai/hub/events.jsonl)
+#     GET  /api/events?limit=n
+#     GET  /api/library    read-only index over ai-library roots
+#     GET  /api/tags       read-only tag definitions (ai-tags root)
+#     GET  /api/adventure  latest story's adventure state, read-only
+#     POST /api/lights     delegate one whitelisted ai-lights command
+#
+#   ai-hub [--port 8766] [--root ~/ai/hub]
+#   ai-hub --self-check   verify bind/auth/endpoints config, exit 1 if bad
+#   ai-hub --manifest     print manifest JSON (handshake for other tools)
+#
+# Env: AI_HUB_PORT, AI_HUB_ROOT, AI_HUB_TOKEN, AI_PROBE_TIMEOUT,
+# AI_KOBOLD_URL, AI_TAVERN_URL, AI_KOKORO_URL, AI_INNKEEPER_URL,
+# AI_OLLAMA_URL, AI_NVIDIA_SMI, AI_BIN_DIR.
+import argparse
+import hmac
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import urllib.request
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+
+BUILD = "ai-hub 2026-12-30"
+HOME = os.path.expanduser("~")
+DEFAULT_PORT = 8766
+PROBE = float(os.environ.get("AI_PROBE_TIMEOUT", "0.4"))
+SMI = os.environ.get("AI_NVIDIA_SMI", "nvidia-smi")
+URLS = {
+    "kobold": os.environ.get("AI_KOBOLD_URL", "http://127.0.0.1:5001"),
+    "tavern": os.environ.get("AI_TAVERN_URL", "http://127.0.0.1:8000"),
+    "kokoro": os.environ.get("AI_KOKORO_URL", "http://127.0.0.1:8880"),
+    "innkeeper": os.environ.get("AI_INNKEEPER_URL", "http://127.0.0.1:48912"),
+    "ollama": os.environ.get("AI_OLLAMA_URL", "http://127.0.0.1:11434"),
+}
+URLS = {k: v.rstrip("/") for k, v in URLS.items()}
+
+# Known tools and the feature flags a current build must expose.
+# A tool present but missing a flag is STALE (older build installed);
+# a tool absent is MISSING. Neither is ever guessed as fine.
+KNOWN_TOOLS = {
+    "ai-menu": ["--self-check"],
+    "ai-bedtime": ["--adventure"],
+    "ai-prompt": [],
+    "ai-library": [],
+    "ai-tags": [],
+    "ai-load": ["--list-json"],
+    "ai-nike": [],
+    "ai-lights": [],
+    "ai-kbd": [],
+    "ai-gpu": [],
+}
+
+CAPABILITIES = ["status", "manifest", "tools-handshake", "event-log",
+                "pwa-shell", "library-index", "tags", "adventure-state",
+                "lights"]
+
+
+def manifest():
+    return {"name": "ai-hub", "build": BUILD, "capabilities": CAPABILITIES,
+            "port": DEFAULT_PORT, "bind": "127.0.0.1"}
+
+
+# ---------- probes (menu-v4 pattern: parallel, short, never guessed) ----
+
+def _tcp(url):
+    u = urlparse(url)
+    try:
+        with socket.create_connection((u.hostname, u.port), timeout=PROBE):
+            return True
+    except OSError:
+        return False
+
+
+def _kobold():
+    """(up, model-name-or-None) from Kobold's own API."""
+    try:
+        with urllib.request.urlopen(URLS["kobold"] + "/api/v1/model",
+                                    timeout=PROBE + 0.6) as r:
+            data = json.load(r)
+    except Exception:
+        return False, None
+    name = data.get("result") if isinstance(data, dict) else None
+    if not name:
+        try:
+            with urllib.request.urlopen(URLS["kobold"] + "/v1/models",
+                                        timeout=PROBE + 0.6) as r:
+                name = json.load(r)["data"][0]["id"]
+        except Exception:
+            name = None
+    return True, (str(name).split("/", 1)[-1] if name else None)
+
+
+def _vram():
+    """(used_mib, total_mib, hog_name) or None when unknown."""
+    try:
+        out = subprocess.run(
+            [SMI, "--query-gpu=memory.used,memory.total",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=2)
+        used, total = [int(x) for x in out.stdout.strip().split(",")]
+    except Exception:
+        return None
+    return {"used_mib": used, "total_mib": total}
+
+
+def probe_all(jobs=None):
+    """All probes in parallel; a dead service costs one timeout.
+    Failures render down/None - never a guess, never a stall."""
+    out = {}
+    if jobs is None:
+        jobs = {"kobold": _kobold, "vram": _vram}
+        for k in ("tavern", "kokoro", "innkeeper", "ollama"):
+            jobs[k] = (lambda k=k: _tcp(URLS[k]))
+
+    def _guarded(k, f):
+        try:
+            out[k] = f()
+        except Exception:
+            pass
+    threads = [threading.Thread(target=_guarded, args=(k, f), daemon=True)
+               for k, f in jobs.items()]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=4)
+    kobold_up, model = out.get("kobold", (False, None))
+    return {
+        "services": {
+            "kobold": {"up": bool(kobold_up), "model": model},
+            "tavern": {"up": bool(out.get("tavern", False))},
+            "kokoro": {"up": bool(out.get("kokoro", False))},
+            "innkeeper": {"up": bool(out.get("innkeeper", False))},
+            "ollama": {"up": bool(out.get("ollama", False))},
+        },
+        "vram": out.get("vram"),
+        "build": BUILD,
+        "time": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+# ---------- tool handshake (generalized menu self-check) ----------
+
+def _tool_path(name, bin_dir=None, which=None):
+    if bin_dir:
+        candidate = os.path.join(bin_dir, name)
+        return candidate if os.path.isfile(candidate) else None
+    return (which or shutil.which)(name)
+
+
+def _run_capture(argv, timeout=5):
+    try:
+        out = subprocess.run(argv, capture_output=True, text=True,
+                             timeout=timeout)
+        return out.stdout + out.stderr
+    except Exception:
+        return ""
+
+
+def check_tools(bin_dir=None, which=None, run=None):
+    """Each known ai-* tool: manifest handshake if it offers one, else
+    --help flag check. Reports ok/stale/missing plainly."""
+    run = run or _run_capture
+    results = {}
+    for name, required_flags in sorted(KNOWN_TOOLS.items()):
+        path = _tool_path(name, bin_dir=bin_dir, which=which)
+        if not path:
+            results[name] = {"state": "missing",
+                             "detail": "%s not found (not installed)" % name}
+            continue
+        manifest_text = run([path, "--manifest"])
+        tool_manifest = None
+        try:
+            parsed = json.loads(manifest_text)
+            if isinstance(parsed, dict) and parsed.get("name"):
+                tool_manifest = parsed
+        except (ValueError, TypeError):
+            pass
+        help_text = run([path, "--help"])
+        missing_flags = [f for f in required_flags
+                         if f not in help_text
+                         and f not in (tool_manifest or {}).get(
+                             "capabilities", [])]
+        if missing_flags:
+            results[name] = {
+                "state": "stale",
+                "detail": "%s missing %s (older build installed?)"
+                          % (name, ", ".join(missing_flags)),
+                "build": (tool_manifest or {}).get("build"),
+            }
+        else:
+            results[name] = {
+                "state": "ok",
+                "detail": "present" + (" + manifest" if tool_manifest
+                                       else ", no manifest yet"),
+                "build": (tool_manifest or {}).get("build"),
+                "capabilities": (tool_manifest or {}).get("capabilities"),
+            }
+    return {"tools": results, "build": BUILD,
+            "ok": all(v["state"] == "ok" for v in results.values())}
+
+
+# ---------- event log ----------
+
+class EventLog:
+    """Append-only JSONL. Morning Paper, library, self-check all read
+    the same truth. Corrupt lines are skipped on read, never hidden
+    from the count."""
+
+    def __init__(self, root):
+        self.root = root
+        self.path = os.path.join(root, "events.jsonl")
+        self._lock = threading.Lock()
+
+    def append(self, event):
+        if not isinstance(event, dict) or not event.get("type"):
+            raise ValueError("event must be an object with a 'type'")
+        record = dict(event)
+        record.setdefault("time", datetime.now(timezone.utc).isoformat())
+        record.setdefault("source", "api")
+        with self._lock:
+            os.makedirs(self.root, exist_ok=True)
+            with open(self.path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(record) + "\n")
+        return record
+
+    def read(self, limit=50):
+        limit = max(1, min(int(limit), 1000))
+        if not os.path.isfile(self.path):
+            return {"events": [], "corrupt": 0}
+        events, corrupt = [], 0
+        with open(self.path, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    events.append(json.loads(line))
+                except ValueError:
+                    corrupt += 1
+        return {"events": events[-limit:], "corrupt": corrupt}
+
+
+# ---------- phase 2: library / tags / adventure / lights ----------
+# Read-only views over the same roots ai-library and ai-tags use
+# (same env names, injectable for tests). Index/metadata only: story
+# prose and prompt bodies never leave through the hub. Missing roots
+# read as empty, corrupt files are flagged, never hidden or guessed.
+
+def _root(value, env, default):
+    return os.path.expanduser(value or os.environ.get(env) or default)
+
+
+class Roots:
+    """ai-library roots, flag > env > default (mirrors ai-library)."""
+
+    def __init__(self, prompts=None, bedtime=None, characters=None,
+                 tags=None, presets=None, prefs_file=None):
+        self.prompts = _root(prompts, "AI_PROMPT_DIR", "~/ai/prompts")
+        self.bedtime = _root(bedtime, "AI_BEDTIME_DIR", "~/ai/bedtime")
+        self.characters = _root(characters, "AI_CHARACTERS_DIR",
+                                "~/ai/characters")
+        # ai-tags root env wins for tags so both tools agree.
+        self.tags = _root(tags, "AI_TAGS_ROOT",
+                          os.environ.get("AI_TAGS_DIR") or "~/ai/tags")
+        self.presets = _root(presets, "AI_PRESETS_DIR", "~/ai/presets")
+        self.prefs_file = _root(prefs_file, "AI_PREFS_FILE",
+                                "~/ai/bedtime/preferences.json")
+
+
+def _read_json(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as exc:
+        return None, str(exc)
+    if not isinstance(data, dict):
+        return None, "top level is not a JSON object"
+    return data, None
+
+
+def _mtime(path):
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return 0.0
+
+
+def _index_json_dir(kind, directory, name_key="name"):
+    items = []
+    if not os.path.isdir(directory):
+        return items
+    for fn in sorted(os.listdir(directory)):
+        if not fn.endswith(".json"):
+            continue
+        path = os.path.join(directory, fn)
+        data, corrupt = _read_json(path)
+        if kind == "prompt":
+            result = (data or {}).get("result") or {}
+            name = str(result.get("title") or os.path.splitext(fn)[0])
+        else:
+            name = str((data or {}).get(name_key)
+                       or os.path.splitext(fn)[0])
+        items.append({"kind": kind, "name": name, "mtime": _mtime(path),
+                      "corrupt": corrupt})
+    return items
+
+
+def library_index(roots):
+    """Counts + name/kind/shelf/mtime/corrupt per item. No bodies."""
+    items = []
+    items += _index_json_dir("prompt", roots.prompts)
+    if os.path.isdir(roots.bedtime):
+        for fn in sorted(os.listdir(roots.bedtime)):
+            folder = os.path.join(roots.bedtime, fn)
+            if not os.path.isdir(folder) or fn in (".trash", "exports"):
+                continue
+            state_path = os.path.join(folder, "state.json")
+            if not os.path.isfile(state_path) and not os.path.isfile(
+                    os.path.join(folder, "story.txt")):
+                continue
+            data, corrupt = (None, None)
+            if os.path.isfile(state_path):
+                data, corrupt = _read_json(state_path)
+            items.append({
+                "kind": "story",
+                "name": str((data or {}).get("title") or fn),
+                "shelf": "library" if (data or {}).get("shelf")
+                         == "library" else "draft",
+                "mtime": _mtime(state_path if os.path.isfile(state_path)
+                                else folder),
+                "corrupt": corrupt})
+    items += _index_json_dir("character", roots.characters)
+    items += _index_json_dir("preset", roots.presets)
+    if os.path.isfile(roots.prefs_file):
+        data, corrupt = _read_json(roots.prefs_file)
+        blends = (data or {}).get("voice_blends")
+        if corrupt:
+            items.append({"kind": "blend", "name": "(preferences)",
+                          "mtime": _mtime(roots.prefs_file),
+                          "corrupt": corrupt})
+        elif isinstance(blends, dict):
+            for name in sorted(blends):
+                items.append({"kind": "blend", "name": str(name),
+                              "mtime": _mtime(roots.prefs_file),
+                              "corrupt": None})
+    counts = {}
+    for item in items:
+        counts[item["kind"]] = counts.get(item["kind"], 0) + 1
+    items.sort(key=lambda i: -i["mtime"])
+    return {"counts": counts, "items": items, "build": BUILD}
+
+
+def tags_index(roots):
+    """Tag definitions: one JSON per tag, or a tags.json mapping.
+    Presets subdir is ai-tags' own; skipped here."""
+    tags = []
+    if os.path.isdir(roots.tags):
+        for fn in sorted(os.listdir(roots.tags)):
+            if not fn.endswith(".json"):
+                continue
+            path = os.path.join(roots.tags, fn)
+            data, corrupt = _read_json(path)
+            if fn == "tags.json" and data is not None:
+                for name, value in sorted(data.items()):
+                    entry = value if isinstance(value, dict) else \
+                        {"meaning": str(value)}
+                    tags.append(_tag_view(str(name), entry, None))
+                continue
+            name = str((data or {}).get("name")
+                       or os.path.splitext(fn)[0])
+            tags.append(_tag_view(name, data or {}, corrupt))
+    return {"tags": tags, "count": len(tags), "build": BUILD}
+
+
+def _tag_view(name, data, corrupt):
+    return {"name": name,
+            "meaning": data.get("meaning") or data.get("definition"),
+            "category": data.get("category"),
+            "aliases": data.get("aliases") or [],
+            "weight": data.get("weight", data.get("default_weight")),
+            "negative": bool(data.get("negative")),
+            "locked": bool(data.get("locked")),
+            "corrupt": corrupt}
+
+
+def adventure_state_view(roots):
+    """Latest story (by state.json mtime) adventure fields, read-only.
+    No story / no adventure dict reads plainly, never invented."""
+    latest, latest_mtime = None, -1.0
+    if os.path.isdir(roots.bedtime):
+        for fn in os.listdir(roots.bedtime):
+            folder = os.path.join(roots.bedtime, fn)
+            state_path = os.path.join(folder, "state.json")
+            if os.path.isdir(folder) and os.path.isfile(state_path) \
+                    and _mtime(state_path) > latest_mtime:
+                latest, latest_mtime = (fn, state_path), _mtime(state_path)
+    if latest is None:
+        return {"story": None, "detail": "no story state found",
+                "build": BUILD}
+    folder_name, state_path = latest
+    data, corrupt = _read_json(state_path)
+    if corrupt:
+        return {"story": folder_name, "corrupt": corrupt, "build": BUILD}
+    adv = data.get("adventure") if isinstance(
+        data.get("adventure"), dict) else {}
+    log = adv.get("choice_log") or []
+    return {
+        "story": str(data.get("title") or folder_name),
+        "shelf": data.get("shelf"),
+        "mode": adv.get("mode", "bedtime"),
+        "heat": adv.get("heat", "clean"),
+        "pending": adv.get("pending"),
+        "choice_log_count": len(log) if isinstance(log, list) else 0,
+        "last_choice": log[-1] if isinstance(log, list) and log else None,
+        "isolated": adv.get("isolated"),
+        "characters": sorted((data.get("characters") or {}).keys())
+                      if isinstance(data.get("characters"), dict) else [],
+        "updated": data.get("updated") or data.get("created"),
+        "build": BUILD,
+    }
+
+
+# ai-lights delegation: whitelist only. setup/diag/menu are
+# interactive/credential flows and never reachable through the hub.
+LIGHTS_COMMANDS = ("on", "off", "toggle", "status", "list",
+                   "brightness", "color", "temp", "scene", "effect")
+
+
+def lights_command(payload, bin_dir=None, which=None, run=None):
+    """Validate + delegate one ai-lights command.
+    Returns (http_code, result_dict)."""
+    if not isinstance(payload, dict):
+        return 400, {"error": "body must be an object"}
+    command = str(payload.get("command") or "").strip().lower()
+    if command not in LIGHTS_COMMANDS:
+        return 400, {"error": "command must be one of: %s"
+                              % ", ".join(LIGHTS_COMMANDS)}
+    argv = [command]
+    value = payload.get("value")
+    if command == "brightness":
+        try:
+            level = int(value)
+        except (TypeError, ValueError):
+            return 400, {"error": "brightness value must be 0-100"}
+        if not 0 <= level <= 100:
+            return 400, {"error": "brightness value must be 0-100"}
+        argv.append(str(level))
+    elif command in ("color", "temp", "scene", "effect"):
+        text = str(value or "").strip()
+        if not text or len(text) > 40 or not all(
+                c.isalnum() or c in "-_# " for c in text):
+            return 400, {"error": "%s value missing or invalid" % command}
+        argv.append(text)
+        if command == "effect" and payload.get("minutes") is not None:
+            try:
+                argv.append(str(float(payload["minutes"])))
+            except (TypeError, ValueError):
+                return 400, {"error": "minutes must be a number"}
+    path = _tool_path("ai-lights", bin_dir=bin_dir, which=which)
+    if not path:
+        return 503, {"error": "ai-lights not installed (missing)",
+                     "state": "missing"}
+    run = run or _run_capture_rc
+    code, output = run([path] + argv)
+    return (200 if code == 0 else 502), {
+        "command": argv, "returncode": code,
+        "output": output.strip()[-500:]}
+
+
+def _run_capture_rc(argv, timeout=20):
+    try:
+        out = subprocess.run(argv, capture_output=True, text=True,
+                             timeout=timeout)
+        return out.returncode, out.stdout + out.stderr
+    except Exception as exc:
+        return 1, str(exc)
+
+
+# ---------- PWA shell ----------
+
+PWA_MANIFEST = {
+    "name": "MiTSUMi Hub", "short_name": "MiTSUMi",
+    "start_url": "/", "display": "standalone",
+    "background_color": "#0d0d14", "theme_color": "#ff2e9a",
+    "icons": [],
+}
+
+SERVICE_WORKER = """\
+// ai-hub shell cache: offline shell only, API always live.
+const CACHE = 'mitsumi-hub-v1';
+self.addEventListener('install', e => {
+  e.waitUntil(caches.open(CACHE).then(c => c.addAll(['/'])));
+  self.skipWaiting();
+});
+self.addEventListener('activate', e => e.waitUntil(clients.claim()));
+self.addEventListener('fetch', e => {
+  if (e.request.url.includes('/api/')) return;  // never cache API
+  e.respondWith(fetch(e.request).catch(() => caches.match('/')));
+});
+"""
+
+SHELL_HTML = """\
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MiTSUMi Hub</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<style>
+body{background:#0d0d14;color:#fff;font-family:system-ui,sans-serif;
+margin:0;padding:16px}
+h1{background:linear-gradient(90deg,#8b3dff,#ff2e9a);
+-webkit-background-clip:text;background-clip:text;color:transparent;
+font-size:28px;margin:4px 0 16px}
+.card{background:#171724;border:1px solid #2a2a3d;border-radius:12px;
+padding:14px;margin:10px 0}
+.card h2{color:#19e3d2;font-size:15px;margin:0 0 8px;
+text-transform:uppercase;letter-spacing:1px}
+.up{color:#3dff8b}.down{color:#ff5c5c}.dim{color:#9a9ab0}
+button{background:#ff2e9a;color:#fff;border:0;border-radius:10px;
+padding:12px 18px;font-size:16px;min-height:48px}
+</style></head><body>
+<h1>MiTSUMi Hub</h1>
+<div class="card"><h2>Services</h2><div id="status" class="dim">probing…</div></div>
+<div class="card"><h2>Tools</h2><div id="tools" class="dim">checking…</div></div>
+<div class="card"><h2>Hub</h2><div id="manifest" class="dim">…</div></div>
+<button onclick="refresh()">Refresh</button>
+<script>
+async function getJSON(path){
+  const r = await fetch(path);
+  if(!r.ok) throw new Error(path + ' ' + r.status);
+  return r.json();
+}
+async function refresh(){
+  try{
+    const s = await getJSON('/api/status');
+    document.getElementById('status').innerHTML =
+      Object.entries(s.services).map(([k,v]) =>
+        `<div class="${v.up?'up':'down'}">${k}: ${v.up?'up':'down'}` +
+        (v.model ? ' — ' + v.model : '') + '</div>').join('') +
+      (s.vram ? `<div class="dim">VRAM ${s.vram.used_mib}/${s.vram.total_mib} MiB</div>`
+              : '<div class="dim">VRAM ?</div>');
+  }catch(e){ document.getElementById('status').textContent = 'hub unreachable'; }
+  try{
+    const t = await getJSON('/api/tools');
+    document.getElementById('tools').innerHTML =
+      Object.entries(t.tools).map(([k,v]) =>
+        `<div class="${v.state==='ok'?'up':'down'}">${k}: ${v.state}</div>`
+      ).join('');
+  }catch(e){ document.getElementById('tools').textContent = '?'; }
+  try{
+    const m = await getJSON('/api/manifest');
+    document.getElementById('manifest').textContent =
+      m.build + ' · ' + m.capabilities.join(', ');
+  }catch(e){ document.getElementById('manifest').textContent = '?'; }
+}
+refresh();
+if('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js');
+</script></body></html>
+"""
+
+
+# ---------- HTTP service ----------
+
+class Hub:
+    def __init__(self, root=None, token=None, probe_fn=None, tools_fn=None,
+                 roots=None, lights_fn=None):
+        self.root = root or os.environ.get(
+            "AI_HUB_ROOT", os.path.join(HOME, "ai", "hub"))
+        self.token = token if token is not None else os.environ.get(
+            "AI_HUB_TOKEN", "")
+        self.events = EventLog(self.root)
+        self.probe_fn = probe_fn or probe_all
+        self.tools_fn = tools_fn or (
+            lambda: check_tools(bin_dir=os.environ.get("AI_BIN_DIR")))
+        self.roots = roots or Roots()
+        self.lights_fn = lights_fn or (
+            lambda payload: lights_command(
+                payload, bin_dir=os.environ.get("AI_BIN_DIR")))
+
+    def authorized(self, headers):
+        if not self.token:
+            return True
+        supplied = headers.get("X-Hub-Token", "")
+        if not supplied:
+            auth = headers.get("Authorization", "")
+            if auth.startswith("Bearer "):
+                supplied = auth[len("Bearer "):]
+        return hmac.compare_digest(supplied, self.token)
+
+
+def make_handler(hub):
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def _send(self, code, body, content_type="application/json"):
+            data = body if isinstance(body, bytes) else body.encode()
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _json(self, code, obj):
+            self._send(code, json.dumps(obj))
+
+        def _guarded(self):
+            if hub.authorized(self.headers):
+                return True
+            self._json(401, {"error": "unauthorized"})
+            return False
+
+        def do_GET(self):
+            parsed = urlparse(self.path)
+            path = parsed.path
+            if path == "/":
+                return self._send(200, SHELL_HTML, "text/html; charset=utf-8")
+            if path == "/manifest.webmanifest":
+                return self._json(200, PWA_MANIFEST)
+            if path == "/sw.js":
+                return self._send(200, SERVICE_WORKER,
+                                  "application/javascript")
+            if path.startswith("/api/"):
+                if not self._guarded():
+                    return
+                if path == "/api/status":
+                    return self._json(200, hub.probe_fn())
+                if path == "/api/manifest":
+                    return self._json(200, manifest())
+                if path == "/api/tools":
+                    return self._json(200, hub.tools_fn())
+                if path == "/api/library":
+                    return self._json(200, library_index(hub.roots))
+                if path == "/api/tags":
+                    return self._json(200, tags_index(hub.roots))
+                if path == "/api/adventure":
+                    return self._json(200, adventure_state_view(hub.roots))
+                if path == "/api/events":
+                    qs = parse_qs(parsed.query)
+                    try:
+                        limit = int(qs.get("limit", ["50"])[0])
+                    except ValueError:
+                        return self._json(400, {"error": "limit must be a number"})
+                    return self._json(200, hub.events.read(limit))
+            return self._json(404, {"error": "not found: %s" % path})
+
+        def _read_json_body(self):
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                length = 0
+            if length <= 0 or length > 65536:
+                return None, "bad body size"
+            try:
+                return json.loads(self.rfile.read(length)), None
+            except (ValueError, TypeError) as e:
+                return None, str(e)
+
+        def do_POST(self):
+            parsed = urlparse(self.path)
+            if parsed.path in ("/api/events", "/api/lights"):
+                if not self._guarded():
+                    return
+                body, error = self._read_json_body()
+                if error:
+                    return self._json(400, {"error": error})
+                if parsed.path == "/api/lights":
+                    code, result = hub.lights_fn(body)
+                    return self._json(code, result)
+                try:
+                    record = hub.events.append(body)
+                except (ValueError, TypeError) as e:
+                    return self._json(400, {"error": str(e)})
+                return self._json(201, record)
+            return self._json(404, {"error": "not found: %s" % parsed.path})
+
+    return Handler
+
+
+def serve(port=DEFAULT_PORT, root=None, token=None):
+    hub = Hub(root=root, token=token)
+    server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(hub))
+    print("%s on http://127.0.0.1:%d (localhost only; "
+          "Tailscale Serve for phone, never Funnel)" % (BUILD, port))
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+def self_check(port=DEFAULT_PORT, root=None):
+    problems = []
+    if not (1 <= port <= 65535):
+        problems.append("bad port %r" % port)
+    root = root or os.environ.get("AI_HUB_ROOT",
+                                  os.path.join(HOME, "ai", "hub"))
+    try:
+        os.makedirs(root, exist_ok=True)
+        probe = os.path.join(root, ".self-check")
+        with open(probe, "w") as f:
+            f.write("ok")
+        os.remove(probe)
+    except OSError as e:
+        problems.append("event root not writable: %s" % e)
+    for route in ("/", "/api/status", "/api/manifest", "/api/tools",
+                  "/api/events", "/api/library", "/api/tags",
+                  "/api/adventure", "/api/lights"):
+        if route not in SHELL_HTML and route not in (
+                "/api/events", "/api/library", "/api/tags",
+                "/api/adventure", "/api/lights"):
+            problems.append("shell missing route %s" % route)
+    if "http://" in SHELL_HTML.split("<script>")[0].split("<style>")[0] \
+            .replace("http://127.0.0.1", ""):
+        pass  # no external assets check lives in tests
+    print("%s self-check: %s" % (BUILD, "OK" if not problems else "PROBLEMS"))
+    for problem in problems:
+        print("  " + problem)
+    if not os.environ.get("AI_HUB_TOKEN"):
+        print("  note: AI_HUB_TOKEN unset - localhost/tailnet is the gate")
+    return 0 if not problems else 1
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="ai-hub", description=__doc__)
+    parser.add_argument("--port", type=int,
+                        default=int(os.environ.get("AI_HUB_PORT",
+                                                   DEFAULT_PORT)))
+    parser.add_argument("--root", default=None,
+                        help="event log root (default ~/ai/hub)")
+    parser.add_argument("--self-check", action="store_true")
+    parser.add_argument("--manifest", action="store_true",
+                        help="print manifest JSON and exit")
+    args = parser.parse_args(argv)
+    if args.manifest:
+        print(json.dumps(manifest()))
+        return 0
+    if args.self_check:
+        return self_check(port=args.port, root=args.root)
+    return serve(port=args.port, root=args.root)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

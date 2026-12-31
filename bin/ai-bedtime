@@ -2714,20 +2714,41 @@ def new_story(seed, model, style=DEFAULT_STYLE):
     return story
 
 
-def fork_story(source):
+def fork_story(source, at_offset=None, choice_log_keep=None,
+               fork_label=None):
     """Branch a story at its spoken point into a new draft folder.
 
     Everything up to what has actually been heard comes along --
     text, bible, corrections, tags, style, custom prompt, character
     voices, chapters -- and unspoken lookahead does not, so the fork
     can be steered somewhere new. The original folder is untouched.
-    Accepts a Story or a path. Returns the new Story."""
+    Accepts a Story or a path. Returns the new Story.
+
+    Fork-from-choice (2026-12-30): at_offset truncates the text at a
+    decision point instead of the spoken point, and choice_log_keep
+    truncates the adventure choice log to that many entries, so the
+    fork replays from before that choice. Pending decision and
+    steering clear; endings gallery entries stay with the original."""
     story = source if isinstance(source, Story) else load_story(source)
     with story.lock:
         spoken = story.spoken
-        text = story.text[:spoken]
+        cut = spoken if at_offset is None else max(
+            0, min(int(at_offset), len(story.text)))
+        text = story.text[:cut]
         state = json.loads(json.dumps(story.state))  # deep copy
         title = story_title(story.dir, story.state)
+    adv = state.get("adventure")
+    if isinstance(adv, dict):
+        if choice_log_keep is not None:
+            adv["choice_log"] = (adv.get("choice_log") or [])[
+                :max(0, int(choice_log_keep))]
+        if at_offset is not None:
+            adv["pending"] = None
+            adv["steering"] = ""
+            adv["passages_since_choice"] = 0
+    state.pop("endings", None)
+    if fork_label:
+        state["forked_at"] = str(fork_label)[:200]
     state["shelf"] = "draft"
     state["spoken_chars"] = len(text)
     state["title"] = (title + " (fork)")[:120]
@@ -3348,6 +3369,158 @@ def adventure_guidance(story):
     return " ".join(parts)
 
 
+# ------------------------------------- fork / endings / novelize --
+# Phase 2b (2026-12-30): branch at any decision, keep an endings
+# gallery, export the run as a clean novel. All state in story.state
+# ("endings"), exports under BASE_DIR/exports like transcript export.
+
+def fork_at_choice(story, index=None):
+    """Fork at a decision point or a choice-log entry.
+
+    index None: fork at the pending decision if there is one, else
+    the classic spoken-point fork. index N (1-based): fork just
+    BEFORE choice N was taken -- text truncates at that choice's
+    offset and the fork's choice log keeps only choices before N,
+    so a different pick can be made. Original untouched, fork is a
+    draft. Returns the new Story."""
+    adv = adventure_state(story)
+    log = adv.get("choice_log") or []
+    if index is None:
+        pending = adv.get("pending") or {}
+        if pending.get("choices"):
+            return fork_story(
+                story, at_offset=pending.get("offset", len(story.text)),
+                choice_log_keep=len(log), fork_label="pending decision")
+        return fork_story(story)
+    index = int(index)
+    if not 1 <= index <= len(log):
+        raise BedtimeError(
+            "choice index must be 1..%d (the choice log length)"
+            % len(log))
+    entry = log[index - 1]
+    return fork_story(
+        story, at_offset=entry.get("offset", len(story.text)),
+        choice_log_keep=index - 1,
+        fork_label="before choice %d: %s" % (index, entry.get("text", "")))
+
+
+def record_ending(story, title=None, kind="finale"):
+    """Record an ending in the story's gallery; shelf to Library.
+
+    Called by /ending (listener-declared finale) -- the story is
+    never auto-ended by the app. Returns the ending record."""
+    with story.lock:
+        adv = adventure_state(story)
+        excerpt = " ".join(story.text[-400:].split())
+        ending = {
+            "title": " ".join(str(title or "").split())[:120]
+                     or story_title(story.dir, story.state),
+            "kind": str(kind or "finale")[:40],
+            "at": datetime.now().astimezone().isoformat(
+                timespec="seconds"),
+            "heat": adv.get("heat"),
+            "mode": adv.get("mode"),
+            "choices": len(adv.get("choice_log") or []),
+            "chars": len(story.text),
+            "excerpt": excerpt,
+        }
+        endings = story.state.get("endings")
+        if not isinstance(endings, list):
+            endings = []
+        endings.append(ending)
+        story.state["endings"] = endings[-50:]
+        story.state["shelf"] = "library"
+        story.save_state()
+        return ending
+
+
+def endings_gallery(base_dir=None):
+    """All recorded endings across stories, newest first.
+
+    Each entry carries its story title/folder/shelf so the Library
+    shelf listing can show where the ending lives. Corrupt states
+    are skipped, never crash the gallery."""
+    base = Path(base_dir) if base_dir else BASE_DIR
+    gallery = []
+    if not base.is_dir():
+        return gallery
+    for path in sorted(base.iterdir()):
+        if not path.is_dir() or path.name in RESERVED_DIRS:
+            continue
+        state = read_story_state(path)
+        if not state:
+            continue
+        for ending in state.get("endings") or []:
+            if isinstance(ending, dict):
+                gallery.append(dict(
+                    ending, story=story_title(path, state),
+                    folder=path.name, shelf=story_shelf(state)))
+    gallery.sort(key=lambda e: str(e.get("at") or ""), reverse=True)
+    return gallery
+
+
+def novelize_text(story):
+    """The run as a clean novel: prose with choices woven in as
+    chapter-break markers at their offsets, speaker markers turned
+    into Name: dialogue. FORMAT-clean markdown, no state leakage."""
+    adv = adventure_state(story)
+    log = [e for e in (adv.get("choice_log") or [])
+           if isinstance(e, dict) and e.get("text")]
+    title = story_title(story.dir, story.state)
+    lines = ["# %s" % title, ""]
+    if story.seed and story.seed != DEFAULT_SEED:
+        lines += ["> Seed: %s" % " ".join(story.seed.split()), ""]
+    text = story.text
+    breaks = sorted(
+        (max(0, min(int(e.get("offset") or 0), len(text))), i + 1, e)
+        for i, e in enumerate(log))
+    pos = 0
+    for offset, number, entry in breaks:
+        chunk = text[pos:offset].strip()
+        if chunk:
+            lines += [_novel_prose(chunk), ""]
+        tags = " [%s]" % " · ".join(entry.get("tags") or []) \
+            if entry.get("tags") else ""
+        lines += ["---", "",
+                  "> **Choice %d:** %s%s" % (number, entry["text"], tags),
+                  ""]
+        pos = offset
+    tail = text[pos:].strip()
+    if tail:
+        lines += [_novel_prose(tail), ""]
+    endings = story.state.get("endings") or []
+    if endings:
+        lines += ["---", "", "## Ending: %s" % endings[-1].get(
+            "title", "Finale"), ""]
+    lines += ["*The End (for now). %d choices taken.*" % len(log), ""]
+    return "\n".join(lines)
+
+
+def _novel_prose(chunk):
+    """Strip [[Speaker]] markers to Name: and tidy blank lines."""
+    chunk = re.sub(r"\[\[([^\]]+)\]\]\s*", r"\1: ", chunk)
+    chunk = re.sub(r"\n{3,}", "\n\n", chunk)
+    return chunk.strip()
+
+
+def export_novelize(story, base_dir=None):
+    """Write novelize_text to exports/<slug>-novel.md, uniquified;
+    an existing export is never overwritten. Returns the path."""
+    base = Path(base_dir) if base_dir else BASE_DIR
+    exports = base / "exports"
+    exports.mkdir(parents=True, exist_ok=True)
+    stem = re.sub(r"[^a-z0-9]+", "-",
+                  story_title(story.dir, story.state).lower()).strip("-")
+    stem = (stem[:60].rstrip("-") or "story") + "-novel"
+    target = exports / (stem + ".md")
+    suffix = 2
+    while target.exists():
+        target = exports / ("%s-%d.md" % (stem, suffix))
+        suffix += 1
+    target.write_text(novelize_text(story), encoding="utf-8")
+    return target
+
+
 # ------------------------------------------------------ character isolate --
 
 def dial_definitions(story):
@@ -3584,7 +3757,8 @@ def apply_adventure_command(story, controls, line):
     line is not one of ours."""
     match = re.match(
         r"^/(mode|choices|heat|isolate|release|dial|align|redefine|"
-        r"savechar|loadchar|pick)\b\s*(.*)$", str(line or "").strip())
+        r"savechar|loadchar|pick|fork|ending|endings|novelize)\b"
+        r"\s*(.*)$", str(line or "").strip())
     if not match:
         return None
     command, rest = match.group(1), match.group(2).strip()
@@ -3667,6 +3841,32 @@ def apply_adventure_command(story, controls, line):
             if kind == "picked":
                 return "chose: %s" % entry["text"]
             return "pick: %s" % kind
+        if command == "fork":
+            index = int(rest) if rest.isdigit() else None
+            if rest and index is None:
+                return ("usage: /fork [choice-number] -- bare forks at "
+                        "the pending decision or spoken point; a number "
+                        "forks just before that choice (log has %d)"
+                        % len(adv.get("choice_log") or []))
+            fork = fork_at_choice(story, index)
+            return ("forked to %s (draft). This run keeps playing the "
+                    "original; resume the fork from Drafts to steer it."
+                    % fork.dir)
+        if command == "ending":
+            ending = record_ending(story, title=rest or None)
+            return ("ending recorded: %s (%d choices, heat %s); story "
+                    "shelved in the Library. /endings lists the gallery."
+                    % (ending["title"], ending["choices"], ending["heat"]))
+        if command == "endings":
+            gallery = endings_gallery()
+            if not gallery:
+                return "endings gallery is empty; /ending records one"
+            return "endings: %s" % "; ".join(
+                "%s (%s, %d choices)" % (e.get("title"), e.get("story"),
+                                         e.get("choices") or 0)
+                for e in gallery[:10])
+        if command == "novelize":
+            return "novel exported to %s" % export_novelize(story)
     except (BedtimeError, ValueError) as exc:
         return str(exc)
     return None
@@ -5521,9 +5721,10 @@ def tag_input_loop(story, stop, stream, controls=None):
                    "/choices [preset|axis=value] /heat <level> "
                    "/isolate <name> /release /dial <name> <dial> "
                    "<-5..5> [slam] /align /redefine <name> <field> "
-                   "<value> /savechar /loadchar; at a decision, "
-                   "number picks, r rerolls, u undoes, any other "
-                   "text inserts your own.")
+                   "<value> /savechar /loadchar /fork [choice#] "
+                   "/ending [title] /endings /novelize; at a "
+                   "decision, number picks, r rerolls, u undoes, "
+                   "any other text inserts your own.")
         else:
             tags = story.set_tags(line)
             status("tags set: %s (steers the next passage written; "
@@ -8387,7 +8588,8 @@ def main(argv=None):
                 except ValueError:
                     pass
         story = new_story(seed or DEFAULT_SEED, model,
-                          style=args.style or DEFAULT_STYLE)
+                          style=args.style) if args.style else \
+            new_story(seed or DEFAULT_SEED, model)
 
     minutes = args.minutes
     if minutes is None:

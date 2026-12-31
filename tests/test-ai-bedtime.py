@@ -362,13 +362,16 @@ class IntegrationTests(unittest.TestCase):
         self.assertNotEqual(self.mock.tts[0][1]["input"], first_text)
 
     def test_wrong_model_refuses_and_any_model_works(self):
+        # Any-model is the default (Jimi, 2026-12-30); --strict-model
+        # is the Rocinante-or-refuse path.
         self.mock.model = "unholy-v2-13b.Q4_K_M"
-        result = self.run_cli("--new", "--minutes", "0.02")
+        result = self.run_cli("--strict-model", "--new",
+                              "--minutes", "0.02")
         self.assertEqual(result.returncode, 2)
         self.assertIn("ai-load Rocinante", result.stderr)
         self.assertIn("Nothing was stopped", result.stderr)
         self.assertFalse((self.home / "ai" / "bedtime").exists())
-        result = self.run_cli("--any-model", "--new", "--minutes", "0.02")
+        result = self.run_cli("--new", "--minutes", "0.02")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_down_and_check_exit_zero(self):
@@ -3289,6 +3292,124 @@ class AdventureTests(unittest.TestCase):
             self.assertIn("take the stairs", guidance)
             self.assertIn("Mara", guidance)
             self.assertIn("decision point", guidance)
+
+
+class ForkEndingsNovelizeTests(unittest.TestCase):
+    """Phase 2b: fork-from-choice, endings gallery, novelize."""
+
+    def setUp(self):
+        self.old_base = bed.BASE_DIR
+
+    def tearDown(self):
+        bed.BASE_DIR = self.old_base
+
+    def make_story(self, td):
+        bed.BASE_DIR = Path(td)
+        story = bed.Story(Path(td) / "orig",
+                          {"seed": "a lantern keeper",
+                           "spoken_chars": 0, "title": "Lantern Tale"},
+                          "")
+        story.dir.mkdir(parents=True)
+        story.story_path.touch()
+        story.save_state()
+        bed.set_mode(story, "adventure")
+        story.text = "The lantern swung. "
+        bed.present_choices(story, bed.parse_choices(
+            "1. Follow the light [curious]\n2. Stay put [safe]\n"
+            "3. Call out [bold]\n", 3), now=1000)
+        bed.pick_choice(story, "1", now=1001)
+        story.text += "She followed it down the pier. "
+        bed.present_choices(story, bed.parse_choices(
+            "1. Board the boat [bold]\n2. Wave instead [safe]\n"
+            "3. Hide [weird]\n", 3), now=1002)
+        bed.pick_choice(story, "2", now=1003)
+        story.text += "[[Mara]] \"You came back.\" The foghorn sounded."
+        story.state["spoken_chars"] = len(story.text)
+        story.story_path.write_text(story.text, encoding="utf-8")
+        story.save_state()
+        return story
+
+    def test_fork_before_choice_truncates_log_and_text(self):
+        with tempfile.TemporaryDirectory() as td:
+            story = self.make_story(td)
+            original_text = story.text
+            fork = bed.fork_at_choice(story, 2)
+            self.assertEqual(fork.shelf, "draft")
+            self.assertTrue(fork.text.endswith("down the pier. "))
+            log = bed.adventure_state(fork)["choice_log"]
+            self.assertEqual(len(log), 1)
+            self.assertEqual(log[0]["text"], "Follow the light")
+            self.assertIsNone(bed.adventure_state(fork)["pending"])
+            self.assertIn("before choice 2", fork.state["forked_at"])
+            # Original untouched.
+            self.assertEqual(story.text, original_text)
+            self.assertEqual(
+                len(bed.adventure_state(story)["choice_log"]), 2)
+            with self.assertRaises(bed.BedtimeError):
+                bed.fork_at_choice(story, 99)
+
+    def test_fork_at_pending_decision(self):
+        with tempfile.TemporaryDirectory() as td:
+            story = self.make_story(td)
+            bed.present_choices(story, bed.parse_choices(
+                "1. Run [bold]\n2. Wait [safe]\n3. Sing [weird]\n", 3),
+                now=2000)
+            fork = bed.fork_at_choice(story)
+            self.assertEqual(fork.text, story.text)
+            self.assertEqual(
+                len(bed.adventure_state(fork)["choice_log"]), 2)
+            self.assertIsNone(bed.adventure_state(fork)["pending"])
+
+    def test_endings_gallery_and_library_shelf(self):
+        with tempfile.TemporaryDirectory() as td:
+            story = self.make_story(td)
+            ending = bed.record_ending(story, title="Foghorn Finale")
+            self.assertEqual(ending["choices"], 2)
+            self.assertEqual(story.shelf, "library")
+            gallery = bed.endings_gallery()
+            self.assertEqual(len(gallery), 1)
+            self.assertEqual(gallery[0]["title"], "Foghorn Finale")
+            self.assertEqual(gallery[0]["story"], "Lantern Tale")
+            self.assertEqual(gallery[0]["shelf"], "library")
+            # Fork does not inherit endings.
+            fork = bed.fork_at_choice(story, 1)
+            self.assertNotIn("endings", fork.state)
+
+    def test_novelize_weaves_choices_and_exports(self):
+        with tempfile.TemporaryDirectory() as td:
+            story = self.make_story(td)
+            bed.record_ending(story, title="Foghorn Finale")
+            novel = bed.novelize_text(story)
+            self.assertIn("# Lantern Tale", novel)
+            self.assertIn("> **Choice 1:** Follow the light [curious]",
+                          novel)
+            self.assertIn("> **Choice 2:** Wave instead [safe]", novel)
+            self.assertIn('Mara: "You came back."', novel)
+            self.assertNotIn("[[", novel)
+            self.assertIn("## Ending: Foghorn Finale", novel)
+            self.assertLess(novel.index("Choice 1"),
+                            novel.index("Choice 2"))
+            path = bed.export_novelize(story)
+            self.assertTrue(path.is_file())
+            self.assertEqual(path.parent.name, "exports")
+            again = bed.export_novelize(story)
+            self.assertNotEqual(path, again)  # never overwrites
+
+    def test_live_commands(self):
+        with tempfile.TemporaryDirectory() as td:
+            story = self.make_story(td)
+            controls = bed.Controls(60)
+            out = bed.apply_adventure_command(story, controls, "/fork 1")
+            self.assertIn("forked to", out)
+            out = bed.apply_adventure_command(story, controls, "/fork x")
+            self.assertIn("usage: /fork", out)
+            out = bed.apply_adventure_command(
+                story, controls, "/ending Foghorn Finale")
+            self.assertIn("ending recorded", out)
+            out = bed.apply_adventure_command(story, controls, "/endings")
+            self.assertIn("Foghorn Finale", out)
+            out = bed.apply_adventure_command(story, controls, "/novelize")
+            self.assertIn("novel exported to", out)
 
 
 class PhoneAdventureTests(unittest.TestCase):
