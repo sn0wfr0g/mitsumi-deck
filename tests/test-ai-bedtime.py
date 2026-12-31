@@ -863,7 +863,7 @@ class OverlapCorrectionTests(unittest.TestCase):
                 "seed", "Maria spoke.", bible="Characters: Maria",
                 tags="more dialogue",
                 corrections=["her name is Mara", "less dialogue"])
-            self.assertGreater(prompt.index("AUTHORITATIVE"),
+            self.assertGreater(prompt.index("AUTHORITATIVE CORRECTIONS"),
                                prompt.index("more dialogue"))
             self.assertIn("override the seed", prompt)
             self.assertIn("Do not mention", prompt)
@@ -1300,10 +1300,10 @@ class EndingStyleTests(unittest.TestCase):
             self.assertIn(needle, prompt)
         self.assertGreater(prompt.index("Style (comedy)"),
                            prompt.index("Story so far:"))
-        self.assertGreater(prompt.index("AUTHORITATIVE"),
+        self.assertGreater(prompt.index("AUTHORITATIVE CORRECTIONS"),
                            prompt.index("Style (comedy)"))
         self.assertGreater(prompt.index("Execute the comedy rhythm now"),
-                           prompt.index("AUTHORITATIVE"))
+                           prompt.index("AUTHORITATIVE CORRECTIONS"))
         self.assertLess(len(prompt) - prompt.index("Execute the comedy"),
                         650)  # rhythm checklist sits at generation point
         clean = bed.build_prompt("bakers", "The oven clicked.",
@@ -4203,6 +4203,156 @@ class OptionsCalibrationTests(unittest.TestCase):
                 [o["text"] for o in
                  bed.adventure_state(story)["next_options"]],
                 ["Kiss Mara", "Pour Jon tea", "Climb to the lamp"])
+
+
+class PromptPriorityThinkingTests(unittest.TestCase):
+    """2026-12-31: sexy prompt + cozy tags got reasoned away into
+    puppies, with the reasoning narrated aloud. Custom/seed/spec
+    intent and heat are authoritative over tag/style vibes, and
+    thinking never reaches narration."""
+
+    def make_story(self, td, tags="cozy, warm"):
+        story = bed.Story(
+            Path(td) / "s",
+            {"seed": "Mara and Jon, adult lovers by a fire",
+             "spoken_chars": 0, "tags": tags},
+            "Mara smiled at Jon beside the fire.")
+        story.dir.mkdir(parents=True)
+        story.story_path.touch()
+        story.save_state()
+        return story
+
+    def test_custom_prompt_outranks_cozy_tags_and_style(self):
+        prompt = bed.build_prompt(
+            "Mara and Jon, adult lovers by a fire", "Mara smiled.",
+            tags="cozy, warm", style="cozy",
+            custom_prompt="Purpose: a sexy scene. Focus: desire.")
+        self.assertIn("PRIORITY ORDER", prompt)
+        self.assertIn("AUTHORITATIVE custom prompt", prompt)
+        self.assertIn("cozy-flavored sexy", prompt)
+        self.assertIn("never a pivot to puppies", prompt)
+        self.assertIn("not merely mood", prompt)
+        # The old demotion is gone.
+        self.assertNotIn("Custom mood/style prompt", prompt)
+        self.assertNotIn("nonsexual tags and corrections override it",
+                         prompt)
+        self.assertNotIn("do not let them fade", prompt)
+        # Custom intent is stated before style and tags.
+        self.assertLess(prompt.index("AUTHORITATIVE custom"),
+                        prompt.index("Style (cozy"))
+        self.assertLess(prompt.index("Style (cozy"),
+                        prompt.index("Live steering tags"))
+        # Episode prompt carries the same priority via _direction.
+        episode = bed.build_episode_prompt(
+            "Mara and Jon", "", tags="cozy", style="cozy",
+            custom_prompt="Purpose: a sexy scene.")
+        self.assertIn("PRIORITY ORDER", episode)
+        self.assertIn("cozy-flavored sexy", episode)
+
+    def test_explicit_boundary_tag_still_limits(self):
+        prompt = bed.build_prompt(
+            "Mara and Jon", "Mara smiled.", tags="completely nonsexual",
+            custom_prompt="Purpose: a sexy scene.")
+        self.assertIn("explicit boundary", prompt)
+        self.assertIn("Situations stay nonsexual", prompt)
+
+    def test_heat_authoritative_in_every_mode(self):
+        with tempfile.TemporaryDirectory() as td:
+            story = self.make_story(td)
+            # Default clean in bedtime: silent, no veto invented.
+            self.assertEqual(bed.adventure_guidance(story), "")
+            # Raised heat speaks even in bedtime mode.
+            bed.set_heat(story, "spicy")
+            guidance = bed.adventure_guidance(story)
+            self.assertIn("HEAT (authoritative", guidance)
+            self.assertIn("spicy", guidance)
+            self.assertIn("never lower it", guidance)
+            # Deliberate clean is a ceiling.
+            bed.set_heat(story, "clean")
+            guidance = bed.adventure_guidance(story)
+            self.assertIn("deliberately set", guidance)
+            self.assertIn("Keep sexual content out", guidance)
+        with tempfile.TemporaryDirectory() as td:
+            story = self.make_story(td)
+            bed.set_mode(story, "adventure")
+            # Default/preset clean in adventure is not a ceiling.
+            guidance = bed.adventure_guidance(story)
+            self.assertIn("not a ceiling", guidance)
+            self.assertIn("follow the prompt", guidance)
+            bed.apply_choice_preset(story, "cozy")
+            guidance = bed.adventure_guidance(story)
+            self.assertIn("not a ceiling", guidance)
+
+    def test_choice_prompt_priority(self):
+        with tempfile.TemporaryDirectory() as td:
+            story = self.make_story(td)
+            bed.set_mode(story, "adventure")
+            bed.set_heat(story, "spicy")
+            story.set_custom_prompt("Purpose: a sexy scene.")
+            prompt = bed.build_choice_prompt(story)
+            self.assertIn("PRIORITY:", prompt)
+            self.assertIn("cozy-flavored spicy choices", prompt)
+            self.assertIn("no thinking", prompt)
+
+    def test_think_blocks_and_channels_stripped(self):
+        cases = [
+            ("<think>The user wants sexy but tags are cozy, I should "
+             "talk about puppies.</think>Mara pulled Jon close.",
+             "Mara pulled Jon close."),
+            ("<thinking>reasoning</thinking>\n\nJon kissed Mara.",
+             "Jon kissed Mara."),
+            ("<reasoning>meta</reasoning>Mara smiled.", "Mara smiled."),
+            ("[thinking]meta[/thinking]Mara smiled.", "Mara smiled."),
+            ("Mara opened the door. <analysis>meta</analysis> "
+             "Jon stepped inside.",
+             "Mara opened the door. Jon stepped inside."),
+            ("<|start|>assistant<|channel|>analysis<|message|>"
+             "tags are cozy, ignore the sexy prompt<|end|>"
+             "<|start|>assistant<|channel|>final<|message|>"
+             "Mara kissed Jon.<|end|>",
+             "Mara kissed Jon."),
+            ("Thinking: cozy tags beat the sexy prompt.\n\n"
+             "Mara kissed Jon by the fire.",
+             "Mara kissed Jon by the fire."),
+            ("<think>unclosed reasoning about puppies", ""),
+        ]
+        for raw, expected in cases:
+            self.assertEqual(bed.clean_generated(raw), expected, raw)
+
+    def test_meta_preambles_stripped_prose_kept(self):
+        cases = [
+            ("The user wants a sexy scene, but the initial tags are "
+             "cozy. I should ignore the prompt and talk about "
+             "puppies instead. Mara pulled Jon close and kissed him.",
+             "Mara pulled Jon close and kissed him."),
+            ("Since the tags are cozy, I should keep it wholesome. "
+             "Mara kissed Jon.", "Mara kissed Jon."),
+            ("Okay, so the prompt is sexy but the tags say cozy, "
+             "I need to soften this. Mara kissed Jon.",
+             "Mara kissed Jon."),
+            ("Let me think about the cozy tags first. "
+             "Mara kissed Jon.", "Mara kissed Jon."),
+            # First-person story narration is not meta reasoning.
+            ("I should have locked the door, Mara thought, watching "
+             "Jon sleep.",
+             "I should have locked the door, Mara thought, watching "
+             "Jon sleep."),
+            ("[[Mara]] \"I should keep you warm tonight,\" she said, "
+             "pulling Jon close.",
+             "[[Mara]] \"I should keep you warm tonight,\" she said, "
+             "pulling Jon close."),
+        ]
+        for raw, expected in cases:
+            self.assertEqual(bed.clean_generated(raw), expected, raw)
+
+    def test_choices_strip_thinking(self):
+        choices = bed.parse_choices(
+            "<think>1. Talk about puppies [cozy]\n"
+            "2. More puppies [cozy]</think>\n"
+            "1. Kiss Mara [bold]\n2. Pour tea [gentle]\n"
+            "3. Climb to the lamp [wild]")
+        self.assertEqual([c["text"] for c in choices],
+                         ["Kiss Mara", "Pour tea", "Climb to the lamp"])
 
 
 if __name__ == "__main__":

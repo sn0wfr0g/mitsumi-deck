@@ -2185,10 +2185,14 @@ class Controls:
                     "longer quiet scenes, more weather and warmth.")
         if f < 0.9:
             return ("Late: very slow and familiar. No new characters, no "
-                    "new plot threads, almost nothing needs to happen.")
+                    "new plot threads, almost nothing needs to happen. "
+                    "Pacing only: this never lowers the seed/custom "
+                    "intent or the heat.")
         return ("The last stretch: nearly still. Safe, repetitive, "
                 "soothing imagery; resting, drifting, warm light. No "
-                "surprises and no dialogue that demands attention.")
+                "surprises and no dialogue that demands attention. "
+                "Pacing only: this never lowers the seed/custom "
+                "intent or the heat.")
 
     def set_paused(self, paused):
         with self.lock:
@@ -3282,6 +3286,10 @@ def adventure_state(story):
             story.state["adventure"] = adv
         adv.setdefault("mode", "bedtime")
         adv.setdefault("heat", "clean")
+        # Default/preset clean is a vibe, not a veto over a sexy
+        # seed/custom prompt; only a deliberate /heat (or phone/CLI
+        # heat setting) makes clean an explicit ceiling.
+        adv.setdefault("heat_explicit", False)
         adv.setdefault("choice_count", 4)
         adv.setdefault("drift_timeout", 60)
         adv.setdefault("passages_since_choice", 0)
@@ -3316,7 +3324,9 @@ def set_heat(story, value):
     if heat is None:
         raise BedtimeError("heat is one of: %s" % "/".join(HEAT_LEVELS))
     with story.lock:
-        adventure_state(story)["heat"] = heat
+        adv = adventure_state(story)
+        adv["heat"] = heat
+        adv["heat_explicit"] = True
         story.save_state()
         return heat
 
@@ -3349,6 +3359,8 @@ def apply_choice_preset(story, name):
             name, ", ".join(sorted(CHOICE_PRESETS))))
     with story.lock:
         adv = adventure_state(story)
+        # A preset's clean heat is a vibe, not an explicit ceiling;
+        # heat_explicit is left as-is (see adventure_state).
         adv["heat"] = preset["heat"]
         for axis_name, weight in preset["axes"].items():
             define_axis(story, axis_name, weight=weight)
@@ -3462,7 +3474,10 @@ def parse_choices(raw, count=4):
     fewer than 3 usable lines survive."""
     count = max(3, min(5, int(count or 4)))
     choices, seen = [], set()
-    for line in str(raw or "").splitlines():
+    # A thinking model may number its reasoning; strip it first so
+    # only real choices parse. (strip_thinking is defined with the
+    # generation cleanup below; resolved at call time.)
+    for line in strip_thinking(raw).splitlines():
         line = line.strip()
         match = re.match(r"^(?:\d+\s*[.)]|[-*•])\s*(.+)$", line)
         if not match:
@@ -3746,6 +3761,13 @@ def build_choice_prompt(story, count=None, retry_note=""):
            "ONE choice may introduce a new element." if wild else ""),
         "Choice axes to draw from: %s." % (", ".join(axes) or "direction"),
         calibration_text(story, count),
+        "PRIORITY: the story setup / custom prompt and the heat "
+        "level above are authoritative for intent and intensity; "
+        "steering tags only flavor choices within that intent. "
+        "Cozy tags plus spicy heat means cozy-flavored spicy "
+        "choices, never tame choices and never a wholesome pivot. "
+        "Output only the numbered choices: no thinking, reasoning, "
+        "or meta commentary.",
     ]
     if retry_note:
         parts.append(retry_note)
@@ -3918,9 +3940,19 @@ def undo_last_choice(story):
 
 
 def adventure_guidance(story):
-    """Steering text folded into the next passage prompt."""
+    """Steering text folded into the next passage prompt.
+
+    Heat is authoritative over tag/style vibes in every mode (it
+    used to vanish entirely in bedtime mode, and in adventure it
+    was a bare label with no definition). Raised heat always
+    speaks; clean speaks only when deliberately set, because
+    default/preset clean must not veto a sexy seed/custom prompt.
+    """
     adv = adventure_state(story)
-    if adv["mode"] == "bedtime" and not adv.get("isolated"):
+    heat = normalize_heat(adv.get("heat")) or "clean"
+    heat_speaks = heat != "clean" or adv.get("heat_explicit")
+    if adv["mode"] == "bedtime" and not adv.get("isolated") \
+            and not heat_speaks:
         return ""
     parts = []
     if adv.get("steering"):
@@ -3929,8 +3961,27 @@ def adventure_guidance(story):
     if adv["mode"] in ("adventure", "drift"):
         parts.append(
             "End the passage on a decision point, never mid-sentence "
-            "and never resolving everything. Heat level set by the "
-            "listener: %s." % adv["heat"])
+            "and never resolving everything.")
+    if heat_speaks:
+        if heat == "clean":
+            parts.append(
+                "HEAT (authoritative, deliberately set by the "
+                "listener): clean -- %s. Keep sexual content out; "
+                "warmth and tension are fine." % HEAT_SCALE["clean"])
+        else:
+            parts.append(
+                "HEAT (authoritative over tag/style vibes): %s -- "
+                "%s. Write at that level between consenting adults; "
+                "cozy/warm/gentle tags or style flavor the scene at "
+                "this heat, they never lower it, soften it away, or "
+                "pivot to wholesome filler."
+                % (heat, HEAT_SCALE[heat]))
+    elif adv["mode"] in ("adventure", "drift"):
+        parts.append(
+            "Heat is at its default (clean) and was not deliberately "
+            "set, so it is not a ceiling: if the seed/custom prompt "
+            "asks for romance or desire, follow the prompt; cozy "
+            "tags flavor that intent, they do not cancel it.")
     if adv.get("isolated"):
         parts.append(
             "Isolated character: %s. Center the scene on her; other "
@@ -4480,7 +4531,7 @@ def apply_adventure_command(story, controls, line):
 
 INSTRUCTIONS = """Write one passage of a long serialized story for an adult.
 
-Continuous prose only. SPEAKER MARKERS ARE REQUIRED: every single time a named character speaks quoted dialogue, put a speaker marker in double square brackets immediately before their quoted words, exactly like: [[Mara]] "The rain sounds nice." No exceptions -- unmarked dialogue is read in the wrong voice. Mark EVERY line of dialogue, even short ones, even when the speaker seems obvious from context, even in rapid back-and-forth exchanges: [[Jon]] "You came back." [[Mara]] "I never left." Use the character's exact name, the same spelling every time. Mark only quoted dialogue, never narration. Never address the listener, ask the listener a question, offer choices, mention an AI or a prompt, explain what you are doing, summarize, or bring the story to a final ending. Do not repeat passages."""
+Continuous prose only. SPEAKER MARKERS ARE REQUIRED: every single time a named character speaks quoted dialogue, put a speaker marker in double square brackets immediately before their quoted words, exactly like: [[Mara]] "The rain sounds nice." No exceptions -- unmarked dialogue is read in the wrong voice. Mark EVERY line of dialogue, even short ones, even when the speaker seems obvious from context, even in rapid back-and-forth exchanges: [[Jon]] "You came back." [[Mara]] "I never left." Use the character's exact name, the same spelling every time. Mark only quoted dialogue, never narration. Output story prose only: no thinking, reasoning, analysis, planning, or meta commentary, tagged or untagged, and never narrate decisions about the prompt, tags, style, or heat. Never address the listener, ask the listener a question, offer choices, mention an AI or a prompt, explain what you are doing, summarize, or bring the story to a final ending. Do not repeat passages."""
 
 
 def corrections_text(corrections):
@@ -4524,34 +4575,88 @@ def style_text(style=DEFAULT_STYLE, tags="", corrections=()):
         text += (" Profanity and crude language are allowed and should "
                  "sound natural, not bleeped or coy.")
     elif style in ("comedy", "vasquez") + CARTOON_STYLES:
-        text += " Keep the language clean unless the tags ask otherwise."
+        text += (" Keep the language clean unless the seed, custom "
+                 "prompt, heat, or tags ask otherwise.")
+    # Style is texture, never a content veto. A house ban inside a
+    # style ("no sexual content", low stakes, gentle momentum) must
+    # not cancel what the seed/custom prompt/heat actually asked for;
+    # only an explicit boundary tag/correction (handled above) does.
+    text += (" Style is subordinate texture and rhythm only: it "
+             "flavors the authoritative seed, custom prompt/spec, and "
+             "heat, and never overrides, softens, or replaces their "
+             "intent. Cozy style plus a sexy prompt means cozy-"
+             "flavored sexy, not a pivot to wholesome filler.")
     return text
+
+
+# Priority order, stated in every writer prompt (Jimi, 2026-12-31:
+# a sexy prompt with initial cozy tags got reasoned away into
+# puppies). The old _direction demoted the custom prompt to
+# "tone, rhythm, and mood" and said clean/nonsexual TAGS override
+# it, while sticky tags said "keep following those tags... do not
+# let them fade" -- so vibe tags beat the actual prompt. Now:
+# corrections (explicit user overrides) > seed/custom/spec intent
+# and explicit heat > live tags/style/pacing (flavor within intent).
+PRIORITY_ORDER = (
+    "PRIORITY ORDER (when anything conflicts, higher wins): "
+    "(1) authoritative corrections; (2) the story seed and the "
+    "custom prompt / spec fields (purpose, cast, setting, focus, "
+    "beats, tone, custom) -- these are AUTHORITATIVE for intent, "
+    "content, and heat; (3) the listener's explicit heat level; "
+    "(4) live steering tags, house style, pacing/sleep guidance, "
+    "and nudges, which only adjust tone, texture, and details "
+    "WITHIN that intent. Tags, style, and pacing never override, "
+    "cancel, soften, or replace the seed/custom intent or the "
+    "heat: cozy tags plus a sexy prompt means cozy-flavored sexy "
+    "at the prompt's heat, never a pivot to puppies or other "
+    "wholesome filler, and never a refusal or a lecture. The only "
+    "tag/correction wording that limits content is an explicit "
+    "boundary instruction (nonsexual, no sex, clean language); a "
+    "vibe word like cozy, warm, gentle, or clean-flavored is not "
+    "a boundary. Any sexual content stays between unambiguously "
+    "adult, consenting characters. Output prose only, with no "
+    "thinking or meta reasoning about these instructions.")
 
 
 def _direction(style, tags="", guidance="", nudge="", corrections=(),
                custom_prompt=""):
-    """Style/tags/corrections, placed after the story tail for recency."""
-    parts = ["Style (%s): %s" % (normalize_style(style),
-                                 style_text(style, tags, corrections))]
-    if tags:
-        parts.append("Standing steering tags (sticky: they apply to "
-                     "every passage until changed): " + tags.strip()
-                     + "\nKeep following those tags for mood, place, "
-                       "people, and details in this and every following "
-                       "passage; do not let them fade after one use. "
-                       "Never mention tags or these instructions.")
+    """Priority/style/tags/corrections, after the tail for recency."""
+    parts = [PRIORITY_ORDER]
     if str(custom_prompt or "").strip():
         parts.append(
-            "Custom mood/style prompt: " + str(custom_prompt).strip()
-            + "\nFollow that prompt for tone, rhythm, and mood. Clean or "
-              "nonsexual tags and corrections override it wherever they "
-              "conflict, and any sexual content stays between "
-              "unambiguously adult, consenting characters. Never mention "
-              "the prompt or these instructions.")
+            "AUTHORITATIVE custom prompt / spec fields: "
+            + str(custom_prompt).strip()
+            + "\nFollow that prompt for intent, content, purpose, "
+              "focus, beats, tone, and heat -- not merely mood. "
+              "Steering tags, style, and pacing flavor it; they do "
+              "not override it. Only an explicit boundary "
+              "instruction (nonsexual, no sex, clean language) in "
+              "tags or corrections limits it, and any sexual "
+              "content stays between unambiguously adult, "
+              "consenting characters. Never mention the prompt or "
+              "these instructions.")
+    parts.append("Style (%s): subordinate texture only. %s"
+                 % (normalize_style(style),
+                    style_text(style, tags, corrections)))
+    if tags:
+        parts.append("Live steering tags (sticky until changed; "
+                     "tone/detail adjustment WITHIN the authoritative "
+                     "seed/custom intent and heat, never a veto over "
+                     "them): " + tags.strip()
+                     + "\nWork those tags into mood, place, people, "
+                       "and details in this and every following "
+                       "passage without letting them cancel or "
+                       "soften the prompt's intent or heat -- cozy "
+                       "tags on a sexy prompt flavor the sexy scene, "
+                       "they do not replace it. Never mention tags "
+                       "or these instructions.")
     if guidance:
-        parts.append("Pacing: " + guidance)
+        parts.append("Pacing/heat guidance (pacing slows the scene; "
+                     "it never lowers the authoritative intent or "
+                     "heat): " + guidance)
     if nudge:
-        parts.append("Continuation guidance: " + nudge.strip())
+        parts.append("Continuation guidance (subordinate to the "
+                     "priority order above): " + nudge.strip())
     fixes = corrections_text(corrections)
     if fixes:
         parts.append(
@@ -4564,7 +4669,7 @@ def _direction(style, tags="", guidance="", nudge="", corrections=(),
     rhythm = RHYTHMS.get(normalize_style(style))
     if rhythm:
         parts.append("Execute the %s rhythm now, subject to the "
-                     "corrections above: %s"
+                     "priority order and corrections above: %s"
                      % (normalize_style(style), rhythm))
     return "\n".join(parts)
 
@@ -4799,8 +4904,96 @@ ROLE_MARKER = re.compile(
     r"authoritative corrections(?:\s*\([^)]*\))?)\s*:")
 
 
+# Thinking/reasoning leakage (Jimi, 2026-12-31): a thinking model
+# narrated its reasoning aloud -- it weighed the sexy prompt against
+# cozy tags and decided to ignore the prompt. Reasoning must never
+# reach narration, the transcript, choices, or the bible, in any
+# wrapper: <think> blocks, harmony/channel markers, labeled
+# "Thinking:" blocks, or untagged meta preambles at passage start.
+_THINK_TAGS = (r"think|thinking|reasoning|thought|analysis|"
+               r"scratchpad|internal|reflection|chain[-_ ]of[-_ ]thought")
+_THINK_BLOCK = re.compile(
+    r"<(%s)\b[^>]*>.*?</\1\s*>" % _THINK_TAGS, re.I | re.S)
+_THINK_BRACKET = re.compile(
+    r"\[(%s)\].*?\[/\1\]" % _THINK_TAGS, re.I | re.S)
+_THINK_UNCLOSED = re.compile(
+    r"<(?:%s)\b[^>]*>.*$" % _THINK_TAGS, re.I | re.S)
+_THINK_STRAY = re.compile(r"</?(?:%s)\b[^>]*>" % _THINK_TAGS, re.I)
+_CHANNEL_FINAL = re.compile(
+    r"<\|channel\|>\s*final\s*<\|message\|>(.*?)"
+    r"(?:<\|end\|>|<\|start\|>|$)", re.I | re.S)
+_CHANNEL_THINK = re.compile(
+    r"<\|channel\|>\s*(?:analysis|commentary|thinking|reasoning)"
+    r"\s*<\|message\|>.*?(?:<\|end\|>|<\|start\|>|$)", re.I | re.S)
+_CHANNEL_MARKER = re.compile(
+    r"<\|(?:start|end|return|message|channel)\|>"
+    r"(?:assistant|system|user|analysis|commentary|final|thinking|"
+    r"reasoning)?", re.I)
+_THINK_LABEL = re.compile(
+    r"^\s*(?:thinking|reasoning|analysis|internal reasoning|"
+    r"chain of thought|thought process|scratchpad)\s*:\s*.*?"
+    r"(?:\n\s*\n|$)", re.I | re.S)
+_FINAL_LABEL = re.compile(
+    r"^\s*(?:final answer|final|passage|response)\s*:\s*", re.I)
+# Untagged meta reasoning at the very start of a passage. Narrow on
+# purpose: it must reference the prompt/tags/user or a writing
+# decision, so first-person story narration ("I should have locked
+# the door") survives untouched.
+_META_PREAMBLE = re.compile(
+    r"^\s*(?:"
+    r"(?:the\s+)?(?:user|listener|prompt|request|instructions?|"
+    r"tags?|system)\b[^.!?\n]{0,240}[.!?]\s*"
+    r"|(?:i|we)\s+(?:should|need|must|will|have\s+to|ought\s+to)\b"
+    r"[^.!?\n]{0,240}?\b(?:write|continue|keep|make|avoid|ignore|"
+    r"focus|describe|narrate|soften|tone|steer|follow|obey|"
+    r"prioritize|treat|handle|produce|generate|tell)\b"
+    r"[^.!?\n]{0,240}[.!?]\s*"
+    r"|(?:let\s+me|let's)\s+(?:think|consider|plan|write|continue|"
+    r"keep|make|focus)\b[^.!?\n]{0,240}[.!?]\s*"
+    r"|(?:okay|ok|alright|so|well)[, ]+(?:so[, ]+)?(?:the|this|i|"
+    r"we|given|since)\b[^.!?\n]{0,240}?\b(?:prompt|tags?|user|"
+    r"listener|"
+    r"cozy|sexy|heat|story|write|should|need)\b[^.!?\n]{0,240}"
+    r"[.!?]\s*"
+    r"|(?:given|since|because|although|even\s+though)\b"
+    r"[^.!?\n]{0,240}?\b(?:prompt|tags?|cozy|sexy|heat|"
+    r"instructions?)\b[^.!?\n]{0,240}[.!?]\s*"
+    r"|(?:this|that)\s+(?:prompt|request)\b[^.!?\n]{0,240}[.!?]\s*"
+    r"|(?:thinking|reasoning|considering|planning)\b[^\n]{0,240}\n"
+    r")", re.I)
+
+
+def strip_thinking(text):
+    """Remove model reasoning/meta from generated text.
+
+    Closed and unclosed think blocks, harmony/channel wrappers
+    (keeping only the final channel), labeled thinking blocks, and
+    untagged meta preambles at the start. Story prose -- including
+    first-person narration -- is preserved.
+    """
+    text = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    final = _CHANNEL_FINAL.search(text)
+    if final:
+        text = final.group(1)
+    else:
+        text = _CHANNEL_THINK.sub("", text)
+        text = _CHANNEL_MARKER.sub("", text)
+    text = _THINK_BLOCK.sub("", text)
+    text = _THINK_BRACKET.sub("", text)
+    text = _THINK_UNCLOSED.sub("", text)
+    text = _THINK_STRAY.sub("", text)
+    while True:
+        stripped = _THINK_LABEL.sub("", text, count=1)
+        stripped = _META_PREAMBLE.sub("", stripped, count=1)
+        if stripped == text:
+            break
+        text = stripped
+    text = _FINAL_LABEL.sub("", text, count=1)
+    return text.strip()
+
+
 def clean_generated(raw):
-    text = str(raw).replace("\r\n", "\n").replace("\r", "\n")
+    text = strip_thinking(raw)
     text = re.sub(r"<\|[^>]+?\|>|</s>|<s>", "", text)
     marker = ROLE_MARKER.search(text)
     if marker:
@@ -5335,7 +5528,7 @@ def update_bible(story, context=None):
     try:
         data = http_json("POST", KOBOLD_URL + "/api/v1/generate", payload,
                          timeout=180)
-        raw = data["results"][0]["text"]
+        raw = strip_thinking(data["results"][0]["text"])
         parsed = json.loads(raw[raw.index("{"):raw.rindex("}") + 1])
         bible = {}
         for key in ("characters", "places", "promises"):
@@ -9285,9 +9478,10 @@ def parse_args(argv=None):
     parser.add_argument("--tags", help="steering tags to start with; while "
                         "narrating, type new tags + Enter anytime")
     parser.add_argument("--custom-prompt", metavar="TEXT",
-                        help="free-text mood/style prompt, persisted with "
-                             "the story in full (never truncated); clean/"
-                             "nonsexual tags and corrections still win")
+                        help="authoritative custom prompt/spec fields, "
+                             "persisted with the story in full (never "
+                             "truncated); tags/style only flavor it, "
+                             "explicit boundary tags/corrections limit it")
     parser.add_argument("--fix", "--correction", action="append",
                         dest="fixes", metavar="TEXT",
                         help="persistent authoritative correction; repeat "
