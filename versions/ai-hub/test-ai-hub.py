@@ -63,17 +63,31 @@ def make_roots(tmp):
         prefs_file=str(base / "bedtime" / "preferences.json"))
 
 
+class FakeProc:
+    pid = 4242
+
+
 class HubServer:
     def __enter__(self):
         self.tmp = tempfile.TemporaryDirectory()
+        self.spawn_calls = []
+
+        def fake_popen(argv, **kwargs):
+            self.spawn_calls.append((argv, kwargs))
+            return FakeProc()
+
+        roots = make_roots(self.tmp.name)
         hub = hub_mod.Hub(
             root=self.tmp.name, token="test-token",
             probe_fn=fake_status,
             tools_fn=lambda: {"tools": {}, "ok": True},
-            roots=make_roots(self.tmp.name),
+            roots=roots,
             lights_fn=lambda payload: hub_mod.lights_command(
                 payload, which=lambda n: "/bin/ai-lights",
-                run=lambda argv: (0, "ok " + " ".join(argv[1:]))))
+                run=lambda argv: (0, "ok " + " ".join(argv[1:]))),
+            start_fn=lambda payload: hub_mod.start_command(
+                payload, roots=roots, hub_root=self.tmp.name,
+                which=lambda n: "/bin/ai-bedtime", popen=fake_popen))
         self.server = ThreadingHTTPServer(
             ("127.0.0.1", 0), hub_mod.make_handler(hub))
         self.port = self.server.server_address[1]
@@ -137,6 +151,15 @@ class HttpTests(unittest.TestCase):
             self.assertIn("min-height:68px", body)
             self.assertIn("#ff2e9a", body)
             self.assertIn("#19e3d2", body)
+            # Custom Start card + tappable Library browse.
+            for marker in ('id="start-card"', 'id="seed"',
+                           'data-mode="adventure"', 'data-mode="drift"',
+                           'data-heat="filthy"', 'id="minutes"',
+                           'id="start-story"', "/api/start",
+                           "/api/start/status",
+                           'id="library-detail"', "lib-item",
+                           "showLibraryDetail", "libraryFilter"):
+                self.assertIn(marker, body)
             # Token: sessionStorage + header, never persistent storage.
             self.assertIn("sessionStorage", body)
             self.assertIn("X-Hub-Token", body)
@@ -230,6 +253,62 @@ class HttpTests(unittest.TestCase):
                         {"command": "nope"}):
                 code, _ = s.request("/api/lights", method="POST", body=bad)
                 self.assertEqual(code, 400, bad)
+
+    def test_custom_start_spawns_detached_with_seed_file(self):
+        with HubServer() as s:
+            code, _ = s.request("/api/start", method="POST",
+                                body={"seed": "lantern"}, token=None)
+            self.assertEqual(code, 401)
+            code, _ = s.request("/api/start/status", token=None)
+            self.assertEqual(code, 401)
+            # Fixture story has a pending decision: warn, don't refuse.
+            code, body = s.request("/api/start", method="POST", body={
+                "seed": "##TITLE## Lantern Gate\n##CAST## Mara\n",
+                "mode": "adventure", "heat": "spicy", "minutes": 30})
+            self.assertEqual(code, 202)
+            data = json.loads(body)
+            self.assertEqual(data["pid"], 4242)
+            self.assertEqual(data["status"], "started")
+            self.assertIn("pending", data["warning"])
+            argv, kwargs = s.spawn_calls[0]
+            self.assertEqual(argv[0], "/bin/ai-bedtime")
+            self.assertIn("--new", argv)
+            self.assertIn("--phone-start", argv)
+            self.assertEqual(argv[argv.index("--mode") + 1], "adventure")
+            self.assertEqual(argv[argv.index("--heat") + 1], "spicy")
+            self.assertEqual(argv[argv.index("--minutes") + 1], "30")
+            seed_path = argv[argv.index("--seed-file") + 1]
+            with open(seed_path) as f:
+                self.assertIn("##TITLE## Lantern Gate", f.read())
+            self.assertTrue(kwargs["start_new_session"])
+            self.assertEqual(kwargs["env"]["PYTHONUNBUFFERED"], "1")
+            self.assertTrue(os.path.isfile(
+                os.path.join(s.tmp.name, "start.log")))
+            # Phone link surfaces from the log once the story prints it.
+            code, body = s.request("/api/start/status")
+            self.assertIsNone(json.loads(body)["phone_url"])
+            with open(os.path.join(s.tmp.name, "start.log"), "a") as f:
+                f.write("Phone controls:\n"
+                        "  http://192.0.2.9:8765/?t=abc123\n")
+            code, body = s.request("/api/start/status")
+            self.assertEqual(json.loads(body)["phone_url"],
+                             "http://192.0.2.9:8765/?t=abc123")
+
+    def test_custom_start_validation_and_missing_tool(self):
+        with HubServer() as s:
+            for bad in ({"seed": ""}, {"seed": "  "}, {"mode": "x",
+                        "seed": "lantern"}, {"heat": "x", "seed": "l"},
+                        {"minutes": 0, "seed": "l"},
+                        {"minutes": 9999, "seed": "l"},
+                        {"minutes": "soon", "seed": "l"},
+                        {"seed": "x" * 20001}):
+                code, _ = s.request("/api/start", method="POST", body=bad)
+                self.assertEqual(code, 400, bad)
+            self.assertEqual(s.spawn_calls, [])
+        code, result = hub_mod.start_command(
+            {"seed": "lantern"}, which=lambda n: None)
+        self.assertEqual(code, 503)
+        self.assertEqual(result["state"], "missing")
 
     def test_unknown_route_404(self):
         with HubServer() as s:

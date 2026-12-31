@@ -6386,8 +6386,10 @@ def start_phone_server(story, controls, port=8765, bind="0.0.0.0"):
                      name="ai-bedtime-phone", daemon=True).start()
     host = lan_ip() if bind == "0.0.0.0" else bind
     url = "http://%s:%d/?t=%s" % (host, server.server_address[1], token)
-    print("Phone controls (this run only, token in the link):")
-    print("  " + url)
+    # flush: a detached spawn (ai-hub Custom Start) logs stdout to a
+    # file; the link must land there immediately, not at buffer flush.
+    print("Phone controls (this run only, token in the link):", flush=True)
+    print("  " + url, flush=True)
     return server, url
 
 
@@ -8457,6 +8459,11 @@ def parse_args(argv=None):
     parser.add_argument("--phone", action="store_true",
                         help="opt-in token-gated phone controls on the LAN "
                              "for this run only; or type /phone while running")
+    parser.add_argument("--phone-start", action="store_true",
+                        help="start the phone controls automatically at "
+                             "story start and print the link (flushed, "
+                             "so a detached hub spawn can log it); same "
+                             "server as --phone / /phone")
     parser.add_argument("--phone-port", type=int, default=8765)
     parser.add_argument("--speed", type=float,
                         help="narration speed (remembered); default 0.92")
@@ -8650,7 +8657,8 @@ def main(argv=None):
         recap = bool(resumed and getattr(story, "spoken", 0)
                      and age is not None and age >= 12)
     return run_story(story, context, minutes, controls.voice, args.speed,
-                     player, controls=controls, phone=args.phone,
+                     player, controls=controls,
+                     phone=bool(args.phone or args.phone_start),
                      phone_port=args.phone_port, recap=bool(recap))
 
 

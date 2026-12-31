@@ -114,6 +114,38 @@ class HttpTests(unittest.TestCase):
             code, body = s.request("/sw.js", token=None)
             self.assertIn("never cache API", body)
 
+    def test_webui_sections_and_token_handling(self):
+        with HubServer() as s:
+            code, body = s.request("/", token=None)
+            self.assertEqual(code, 200)
+            # Big PLAY card first: adventure + pending choices, with the
+            # honest note that picks live on ai-bedtime's phone server.
+            for marker in ('id="play-card"', 'id="adventure"',
+                           'id="choices"', 'id="phone-link"',
+                           "/api/adventure", "ai-bedtime phone"):
+                self.assertIn(marker, body)
+            # Fun sections: library counts, tags, lights, status/tools.
+            for marker in ('id="library-card"', "/api/library",
+                           'id="tags-card"', "/api/tags",
+                           'id="lights-card"', "/api/lights",
+                           'data-lights="on"', 'data-lights="off"',
+                           'data-lights="toggle"', 'id="brightness"',
+                           'id="status-card"', "/api/status",
+                           'id="tools-card"', "/api/tools"):
+                self.assertIn(marker, body)
+            # Phone-first big tap targets, hot-pink/teal dark.
+            self.assertIn("min-height:68px", body)
+            self.assertIn("#ff2e9a", body)
+            self.assertIn("#19e3d2", body)
+            # Token: sessionStorage + header, never persistent storage.
+            self.assertIn("sessionStorage", body)
+            self.assertIn("X-Hub-Token", body)
+            self.assertNotIn("localStorage", body)
+            # Zero external assets.
+            self.assertNotIn('src="http', body)
+            self.assertNotIn('href="http', body)
+            self.assertNotIn("@import", body)
+
     def test_api_requires_token(self):
         with HubServer() as s:
             code, _ = s.request("/api/status", token=None)

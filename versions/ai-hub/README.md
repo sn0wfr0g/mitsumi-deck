@@ -25,7 +25,7 @@ Env: `AI_HUB_PORT`, `AI_HUB_ROOT` (default `~/ai/hub`),
 
 | Route | What |
 |---|---|
-| `GET /` | Fun WebUI PWA shell, phone-first big tap targets (hot-pink/teal on dark, zero external assets): PLAY Adventure card (live pending choices from `/api/adventure`, polled; picks happen on ai-bedtime's phone server — paste its `/phone` link once, session-only), Library counts, Tags, Lights buttons (on/off/toggle/brightness via `POST /api/lights`), Services, Tools, Hub. Token prompted once on 401, kept in memory + `sessionStorage` only, sent as `X-Hub-Token` |
+| `GET /` | Fun WebUI PWA shell, phone-first big tap targets (hot-pink/teal on dark, zero external assets): PLAY Adventure card (live pending choices from `/api/adventure`, polled; picks happen on ai-bedtime's phone controls), Custom Start card (seed textarea — plain or `##SPEC##` — mode/heat chips, minutes, Start), Library browse (kind filter chips, tappable items, detail = name/kind/shelf/updated/corrupt, bodies never), Tags, Lights buttons (on/off/toggle/brightness via `POST /api/lights`), Services, Tools, Hub. Token prompted once on 401, kept in memory + `sessionStorage` only, sent as `X-Hub-Token` |
 | `GET /manifest.webmanifest`, `GET /sw.js` | installability; shell cached offline, API never cached |
 | `GET /api/status` | probed services (kobold/tavern/kokoro/innkeeper/ollama) + VRAM; parallel short timeouts, failures down/? never guessed |
 | `GET /api/manifest` | hub name/build/capabilities |
@@ -36,6 +36,8 @@ Env: `AI_HUB_PORT`, `AI_HUB_ROOT` (default `~/ai/hub`),
 | `GET /api/tags` | read-only tag definitions from ai-tags root (per-file JSON or `tags.json` mapping) |
 | `GET /api/adventure` | latest story's adventure state (mode/heat/pending/choice log/isolated), read-only |
 | `POST /api/lights` | delegate one whitelisted ai-lights command (`on/off/toggle/status/list/brightness/color/temp/scene/effect`); `setup/diag/menu` never reachable; missing tool = 503 plainly |
+| `POST /api/start` | Custom Start: `{"seed", "mode": bedtime/adventure/drift, "heat": clean/flirty/spicy/extra/filthy, "minutes": 1-480}` validated, seed written to `~/ai/hub/start-seeds/seed-<stamp>.txt` (never argv), spawns `ai-bedtime --new --seed-file … --mode … --heat … --minutes … --phone-start` detached (`start_new_session`, stdin closed, stdout/stderr appended to `~/ai/hub/start.log`, `PYTHONUNBUFFERED=1`); returns 202 `{pid, status, warning}` — a pending adventure decision warns in `warning`, never refuses; missing ai-bedtime = 503 |
+| `GET /api/start/status` | latest phone-controls link parsed from the tail of `~/ai/hub/start.log` (`phone_url`, null until the story prints it); the WebUI polls this after a Custom Start and wires the PLAY card's controls button automatically |
 
 Phase-2 roots mirror ai-library/ai-tags env names (`AI_PROMPT_DIR`,
 `AI_BEDTIME_DIR`, `AI_CHARACTERS_DIR`, `AI_TAGS_ROOT`/`AI_TAGS_DIR`,
@@ -138,7 +140,11 @@ localhost port.
 
 - Phone choice UI still lives in ai-bedtime's own phone server;
   hub `/api/adventure` is read-only state, picks don't go through
-  the hub yet. Keyboard endpoint not built.
+  the hub yet — Custom Start auto-starts that server
+  (`--phone-start`) and surfaces its link. Library browse is
+  metadata-only; no resume/start-from-library yet. Keyboard
+  endpoint not built. Custom Start spawn + phone-link polling
+  untested live on selekta/phone.
 - Real selekta probes/roots, Tailscale Serve reachability, phone
   PWA install/feel, real ai-lights delegation.
 - systemd unit written, not installed/enabled (Jimi's go).

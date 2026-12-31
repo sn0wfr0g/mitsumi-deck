@@ -717,6 +717,24 @@ class ReliabilityIntegrationTests(unittest.TestCase):
         self.assertEqual(prefs["ambience"], "rain")
         self.assertEqual(prefs["narrator"], "calm-male")
 
+    def test_phone_start_flag_auto_starts_and_prints_link(self):
+        # ai-hub Custom Start spawns detached with --phone-start and
+        # a --seed-file; the phone link must print at story start.
+        seed_file = self.home / "seed.txt"
+        seed_file.write_text("##TITLE## Lantern Gate\n"
+                             "##CAST## Mara, Jon\n"
+                             "##STORY## Mara finds a brass lantern.\n"
+                             "##END##\n")
+        result = self.run_cli("--new", "--mode", "adventure",
+                              "--heat", "clean", "--minutes", "0.04",
+                              "--seed-file", str(seed_file),
+                              "--phone-start", "--phone-port", "0",
+                              PLAYER_SLEEP="0.04")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Phone controls", result.stdout)
+        self.assertIn("/?t=", result.stdout)
+        self.assertIn("Spec sections picked up", result.stdout)
+
     def test_live_tags_steer_later_generation(self):
         self.mock.gen_delay = 0.25
         old = (bed.KOBOLD_URL, bed.KOKORO_URL, bed.BASE_DIR)
@@ -3414,6 +3432,12 @@ class ForkEndingsNovelizeTests(unittest.TestCase):
 
 class PhoneAdventureTests(unittest.TestCase):
     """Phase 2a: phone choice screen on the existing phone server."""
+
+    def test_phone_start_flag_parses(self):
+        args = bed.parse_args(["--new", "--phone-start"])
+        self.assertTrue(args.phone_start)
+        self.assertFalse(args.phone)
+        self.assertFalse(bed.parse_args(["--new"]).phone_start)
 
     def make_story(self, td):
         story = bed.Story(Path(td) / "s",

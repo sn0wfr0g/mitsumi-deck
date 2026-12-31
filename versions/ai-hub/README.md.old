@@ -25,7 +25,7 @@ Env: `AI_HUB_PORT`, `AI_HUB_ROOT` (default `~/ai/hub`),
 
 | Route | What |
 |---|---|
-| `GET /` | PWA shell: status cards, tools, manifest (hot-pink/teal on dark) |
+| `GET /` | Fun WebUI PWA shell, phone-first big tap targets (hot-pink/teal on dark, zero external assets): PLAY Adventure card (live pending choices from `/api/adventure`, polled; picks happen on ai-bedtime's phone server — paste its `/phone` link once, session-only), Library counts, Tags, Lights buttons (on/off/toggle/brightness via `POST /api/lights`), Services, Tools, Hub. Token prompted once on 401, kept in memory + `sessionStorage` only, sent as `X-Hub-Token` |
 | `GET /manifest.webmanifest`, `GET /sw.js` | installability; shell cached offline, API never cached |
 | `GET /api/status` | probed services (kobold/tavern/kokoro/innkeeper/ollama) + VRAM; parallel short timeouts, failures down/? never guessed |
 | `GET /api/manifest` | hub name/build/capabilities |
