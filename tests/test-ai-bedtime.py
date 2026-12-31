@@ -4637,5 +4637,234 @@ class SteeringEchoTests(unittest.TestCase):
         self.assertIn("silent direction, never quoted", prompt)
 
 
+
+class SpecValidatorTests(unittest.TestCase):
+    """Dec 31 2026: Jimi's 38-rule pre-accept validator, hard fail
+    any miss. His calls: HEAT gains max + word/N (max/4 passes,
+    extreme/5 fails); sofa is never a preset; axis=chaotic:2 /
+    axis=chaotic pass, bare axis=2 fails unnamed."""
+
+    PASSING = """##TITLE##
+Sofa After Film
+##CAST##
+- Female. Nadia, 26; appearance: hair clipped up, small gold hoops; build: flat chest, long thighs; temperament: dry, understated; tics: short laughs, looking away.
+- Male. Haddad, 38; job: sound engineer; marker: scar through one eyebrow; patient, quiet, unbothered; toward her he talks in short factual lines.
+- Narrator: dry, level, close; tracks hands and clothing; never uses a word she would not use.
+##SETTING##
+Location: her flat, one sofa, late evening. Props: blanket, glasses, lamp.
+Hazard: the credits end and neither moves. Sound: fridge, traffic, credits.
+##PURPOSE##
+Two adults sit after a film and decide without discussing it. It starts with a hand on a knee and ends with both of them finished. No plot and no conflict carry it.
+##TAGS##
+sofa, blanket, lamp, glasses, evening, credits
+##FOCUS##
+The contradiction is that neither speaks and both decide. Clothing damage in order: first the blanket slips, then her shirt opens, finally his belt loosens. One size beat: her foot stays on the floor. One prop: the glasses stay where they fall. Narrator tell: actions are reported, feelings are not.
+##VOICE##
+Her phrases are short and flat. Allowed words stay plain and direct. Banned: core, folds.
+##BEATS##
+- The credits run over the sofa in the evening.
+- His hand rests on her knee under the blanket.
+- She shifts and his hand moves higher.
+- The blanket falls and her shirt opens.
+- She laughs while the lamp glows.
+- The glasses stay on the floor.
+##OPTIONAL##
+lamp switched off, second blanket, glasses upright, sofa cushion
+##AVOID##
+romance, ageplay, first time. Setting-specific: no bed, no music.
+##TWIST##
+The credits end and silence fills the flat. A door sounds in the hall and she stills his hand. She decides it does not matter and the sofa creaks.
+##AFTERMATH##
+She lies flat with one foot on the floor. She notices the glass on its side. She asks whether he is staying.
+##TONE##
+Dry and level throughout. Lines stay short and flat. Her laughs stay short. The narrator reports actions only.
+##LENGTH##
+1600 words. Ceiling 2200.
+##MODE##
+drift
+##HEAT##
+max/4
+##CHOICES##
+cozy count=4 drift=40 alignment=off axis=chaotic:2
+##MINUTES##
+14
+##STORY##
+The credits run and Nadia sits beside Haddad on the sofa. (The fridge hums.) His hand rests on her knee under the blanket and she shifts toward him. *“Like that,” she says.* “Stay,” he says, and his hand moves higher. She laughs shortly and looks away while the lamp glows.
+##OPTIONS##
+- She shifts under the blanket [blanket]
+- He pushes the blanket aside [sofa]
+- She laughs and looks away [tics]
+- He reaches for the glasses [glasses]
+##END##"""
+
+    def rules(self, text):
+        return [rule for rule, _msg in bed.validate_spec(text)]
+
+    def test_passing_fixture_passes(self):
+        self.assertEqual(bed.validate_spec(self.PASSING), [])
+        self.assertEqual(
+            bed.format_spec_validation(
+                bed.validate_spec(self.PASSING)), "PASS")
+
+    def test_sofa_like_fails_preset_and_axis_not_heat(self):
+        sofa = self.PASSING.replace(
+            "cozy count=4 drift=40 alignment=off axis=chaotic:2",
+            "sofa count=4 drift=40 heat=max axis=2 alignment=off")
+        rules = self.rules(sofa)
+        self.assertIn(24, rules)
+        self.assertIn(26, rules)
+        self.assertIn(27, rules)
+        # max/4 HEAT and heat=max both pass by Jimi's call.
+        self.assertNotIn(23, rules)
+        out = bed.format_spec_validation(bed.validate_spec(sofa))
+        self.assertTrue(out.startswith("FAIL"))
+        self.assertIn("Rule 27:", out)
+        self.assertIn("unknown preset 'sofa'", out)
+
+    def test_heat_enum_max_and_composites(self):
+        for good in ("clean", "0", "spicy", "2", "spicy/2",
+                     "filthy/4", "max", "max/4", "clean/0"):
+            text = self.PASSING.replace("max/4", good)
+            self.assertNotIn(23, self.rules(text), good)
+        for bad in ("extreme/5", "extreme", "spicy/4", "5", "2/4",
+                    "lukewarm", "max/3"):
+            text = self.PASSING.replace("max/4", bad)
+            self.assertIn(23, self.rules(text), bad)
+
+    def test_axis_forms_validator_and_parser(self):
+        for good in ("axis=chaotic", "axis=chaotic:2",
+                     "axis=chaotic:max", "direction=2"):
+            text = self.PASSING.replace("axis=chaotic:2", good)
+            self.assertNotIn(26, self.rules(text), good)
+        text = self.PASSING.replace("axis=chaotic:2", "axis=2")
+        self.assertIn(26, self.rules(text))
+        with tempfile.TemporaryDirectory() as td:
+            story = bed.Story(Path(td) / "s",
+                              {"seed": "seed", "spoken_chars": 0},
+                              "")
+            story.dir.mkdir(parents=True)
+            story.story_path.touch()
+            story.save_state()
+            out = bed.parse_choices_command(
+                story, "cozy axis=chaotic:2")
+            self.assertIn("axis=chaotic:2", out)
+            self.assertEqual(
+                bed.adventure_state(story)["axes"]["chaotic"]
+                ["weight"], 2)
+            out = bed.parse_choices_command(story, "axis=weirdness")
+            self.assertIn("axis=weirdness", out)
+            self.assertIn(
+                "weirdness", bed.adventure_state(story)["axes"])
+            with self.assertRaises(bed.BedtimeError):
+                bed.parse_choices_command(story, "axis=2")
+
+    def test_structure_hard_fails(self):
+        self.assertIn(1, self.rules("hello\n" + self.PASSING))
+        self.assertIn(4, self.rules(self.PASSING + " "))
+        self.assertIn(4, self.rules(self.PASSING + "\n\n"))
+        missing = self.PASSING.replace("##TWIST##\n", "")
+        self.assertIn(2, self.rules(missing))
+        empty = self.PASSING.replace(
+            "Dry and level throughout. Lines stay short and flat. "
+            "Her laughs stay short. The narrator reports actions "
+            "only.", "")
+        self.assertIn(5, self.rules(empty))
+        dash = self.PASSING.replace("##OPTIONS##\n- She shifts",
+                                     "##OPTIONS##\n-\n- She shifts")
+        self.assertIn(30, self.rules(dash))
+
+    def test_enums_options_consistency(self):
+        self.assertIn(25, self.rules(
+            self.PASSING.replace("drift=40", "drift=60")))
+        self.assertIn(25, self.rules(
+            self.PASSING.replace("count=4", "count=6")))
+        self.assertIn(25, self.rules(
+            self.PASSING.replace("alignment=off",
+                                 "alignment=medium")))
+        self.assertIn(22, self.rules(
+            self.PASSING.replace("\ndrift\n", "\nchaos\n")))
+        self.assertIn(28, self.rules(
+            self.PASSING.replace("\n14\n", "\n14.5\n")))
+        mixed = self.PASSING.replace(
+            "- He reaches for the glasses [glasses]",
+            "- He reaches for the glasses")
+        self.assertIn(31, self.rules(mixed))
+        question = self.PASSING.replace(
+            "- She shifts under the blanket [blanket]",
+            "- Does she shift under the blanket [blanket]?")
+        self.assertIn(30, self.rules(question))
+        many = self.PASSING.replace(
+            "##END##",
+            "\n".join("- She moves her hand [x]"
+                      for _ in range(5)) + "\n##END##")
+        self.assertIn(29, self.rules(many))
+        self.assertIn(35, self.rules(
+            self.PASSING.replace("the lamp glows",
+                                 "the lamp glows at her core")))
+        fast = self.PASSING.replace("\n14\n", "\n5\n")
+        self.assertIn(36, self.rules(fast))
+        out = bed.format_spec_validation(bed.validate_spec(fast))
+        self.assertIn("Rule 36 HEURISTIC:", out)
+        bad_heat = bed.format_spec_validation(bed.validate_spec(
+            self.PASSING.replace("max/4", "extreme/5")))
+        self.assertIn("Rule 23:", bad_heat)
+        self.assertNotIn("Rule 23 HEURISTIC", bad_heat)
+
+    def test_cli_file_and_stdin(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "spec.txt"
+            path.write_text(self.PASSING, encoding="utf-8")
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                self.assertEqual(
+                    bed.main(["--validate-spec", str(path)]), 0)
+            self.assertEqual(buf.getvalue().strip(), "PASS")
+            sofa = self.PASSING.replace("cozy count=4",
+                                         "sofa count=4")
+            old_stdin = sys.stdin
+            try:
+                sys.stdin = io.StringIO(sofa)
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    self.assertEqual(
+                        bed.main(["--validate-spec"]), 1)
+            finally:
+                sys.stdin = old_stdin
+            self.assertIn("Rule 27:", buf.getvalue())
+
+    def test_live_validate_and_spec_paste_gate(self):
+        with tempfile.TemporaryDirectory() as td:
+            story = bed.Story(Path(td) / "s",
+                              {"seed": "seed", "spoken_chars": 0},
+                              "")
+            story.dir.mkdir(parents=True)
+            story.story_path.touch()
+            story.save_state()
+            path = Path(td) / "spec.txt"
+            path.write_text(self.PASSING, encoding="utf-8")
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                bed.tag_input_loop(
+                    story, threading.Event(),
+                    io.StringIO("/validate %s\n" % path))
+            self.assertIn("validate: PASS", buf.getvalue())
+            # A failing full-spec paste applies nothing.
+            sofa = self.PASSING.replace("cozy count=4",
+                                         "sofa count=4")
+            read_fd, write_fd = os.pipe()
+            os.write(write_fd, (sofa + "\n").encode())
+            os.close(write_fd)
+            self.addCleanup(os.close, read_fd)
+            reader = bed._PasteLineReader(read_fd)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                bed.tag_input_loop(story, threading.Event(),
+                                   io.StringIO(""), reader=reader)
+            self.assertIn("spec rejected: FAIL", buf.getvalue())
+            self.assertIn("Rule 27", buf.getvalue())
+            self.assertEqual(bed.adventure_state(story)["heat"],
+                             "clean")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

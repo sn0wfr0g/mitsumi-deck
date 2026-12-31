@@ -3456,6 +3456,18 @@ def parse_choices_command(story, text):
         elif key == "heat" and parse_heat_value(value) is None:
             raise BedtimeError(
                 "heat is one of: %s (or 0-4)" % "/".join(HEAT_LEVELS))
+        elif key == "axis":
+            # axis=name:value / axis=name (Jimi 2026-12-31); a bare
+            # axis=2 is unnamed and rejected, never guessed.
+            name, _, weight = value.partition(":")
+            if not re.fullmatch(r"[a-z][a-z-]*", name):
+                raise BedtimeError(
+                    "axis=%s is unnamed; use axis=name:value" % value)
+            if weight and weight not in _WEIGHT_WORDS and \
+                    not weight.lstrip("-").isdigit():
+                raise BedtimeError(
+                    "axis weight is 0-5 or a weight word, got %r"
+                    % weight)
     done = []
     # Preset token(s) first, so axis=value pairs override the preset
     # (##CHOICES## dark count=5 heat=3). A bare preset is the old
@@ -3495,6 +3507,18 @@ def parse_choices_command(story, text):
                     "heat is one of: %s (or 0-4)"
                     % "/".join(HEAT_LEVELS))
             done.append("heat=%s" % set_heat(story, value))
+        elif key == "axis":
+            name, _, weight = value.partition(":")
+            if not weight:
+                define_axis(story, name)
+                done.append("axis=%s" % name)
+            elif weight in _WEIGHT_WORDS:
+                define_axis(story, name,
+                            weight=_WEIGHT_WORDS[weight])
+                done.append("axis=%s:%s" % (name, weight))
+            else:
+                define_axis(story, name, weight=int(weight))
+                done.append("axis=%s:%s" % (name, weight))
         elif value in _WEIGHT_WORDS:
             define_axis(story, key, weight=_WEIGHT_WORDS[value])
             done.append("%s=%s" % (key, value))
@@ -6724,7 +6748,37 @@ def tag_input_loop(story, stop, stream, controls=None, reader=None):
             line = first
         if not line:
             continue
+        if line == "/validate" or line.startswith("/validate "):
+            # Pre-accept validator, live: /validate <file> checks a
+            # spec on disk and changes nothing.
+            target = line[len("/validate"):].strip()
+            if not target:
+                status("usage: /validate <spec-file> (38-rule "
+                       "pre-accept check; a full ##TITLE##...##END## "
+                       "paste is validated before it applies)")
+            else:
+                try:
+                    spec_text = Path(target).expanduser().read_text(
+                        encoding="utf-8")
+                except OSError as exc:
+                    status("validate: cannot read %s (%s)"
+                           % (target, exc))
+                else:
+                    for out in format_spec_validation(
+                            validate_spec(spec_text)).splitlines():
+                        status("validate: %s" % out)
+            continue
         if "##" in line:
+            if "##TITLE##" in line and "##END##" in line:
+                # A full spec paste is pre-accept validated live:
+                # any miss rejects the whole paste, nothing applies.
+                failures = validate_spec(line)
+                if failures:
+                    for out in format_spec_validation(
+                            failures).splitlines():
+                        status("spec rejected: %s" % out)
+                    continue
+                status("spec validated: PASS")
             # A quickfire/spec paste works live too, same fields.
             idea, quick = parse_quickfire(line)
             done = []
@@ -6931,7 +6985,10 @@ def tag_input_loop(story, stop, stream, controls=None, reader=None):
                    "/ending [title] /endings /novelize "
                    "/options a | b [tags] | c (your exact one-shot "
                    "set for the next decision, max 8; /options "
-                   "clear); ##OPTIONS## paste works too; at a "
+                   "clear); ##OPTIONS## paste works too; "
+                   "/validate <file> runs the 38-rule pre-accept "
+                   "check and a full spec paste is validated "
+                   "before it applies; at a "
                    "decision, number picks, r rerolls, u undoes, "
                    "any other text inserts your own.")
         else:
@@ -8167,6 +8224,549 @@ def _spec_custom(quick):
         # v2 VOICE is vocabulary/tics, not a Kokoro voice id.
         lines.append("Voice: %s" % voice)
     return " ".join(lines)
+
+
+# ------------------------------------------------- spec validator --
+# PRE-ACCEPT VALIDATOR (Jimi, 2026-12-31): hard fail on any miss,
+# no partial credit. 38 rules over a FORMAT SPEC v2 paste: structure
+# (21 headings, exact order), cast shape, field shape/counts, enums,
+# OPTIONS, STORY, consistency. Output is PASS, or a numbered FAIL
+# list carrying rule numbers; heuristic rules print HEURISTIC.
+# Jimi's calls where validator and parser disagreed: HEAT gains max
+# and word/N composites (filthy/4, max/4 pass; extreme/5 fails; no
+# arbitrary words); sofa is never a preset (fix the seed, not the
+# rule); a numeric axis must carry its name (axis=chaotic:2 passes,
+# axis=chaotic passes, bare axis=2 fails unnamed).
+
+SPEC_HEADINGS = ("TITLE", "CAST", "SETTING", "PURPOSE", "TAGS",
+                 "FOCUS", "VOICE", "BEATS", "OPTIONAL", "AVOID",
+                 "TWIST", "AFTERMATH", "TONE", "LENGTH", "MODE",
+                 "HEAT", "CHOICES", "MINUTES", "STORY", "OPTIONS",
+                 "END")
+SPEC_HEURISTIC_RULES = frozenset(
+    (11, 12, 14, 15, 18, 19, 30, 33, 35, 36, 37))
+_SPEC_PRESETS = ("cozy", "romantic", "dark", "chaotic", "lore")
+_SPEC_HEAT_WORDS = {"clean": 0, "flirty": 1, "spicy": 2, "extra": 3,
+                    "filthy": 4, "max": 4}
+_SPEC_ADJECTIVES = frozenset(
+    "dry level close patient quiet unbothered understated flat "
+    "warm cold calm blunt gentle rough soft hard sharp slow quick "
+    "steady careful careless kind cruel shy bold brazen honest "
+    "deceptive devoted hungry cool distant tender playful stern "
+    "wry plain spare exact loose tense relaxed alert sleepy "
+    "hungry thirsty tall short broad slim long small large dark "
+    "fair pale bright dim loud silent still restless patient".split())
+
+
+def _spec_fail(failures, rule, message):
+    item = (rule, message)
+    if item not in failures:
+        failures.append(item)
+
+
+def _spec_sentences(text):
+    text = " ".join(str(text or "").split())
+    if not text or text == "-":
+        return []
+    parts = re.split(r"(?<=[.!?])\s+", text)
+    return [p for p in parts if p.strip()]
+
+
+def _spec_lines(text):
+    return [line.strip() for line in str(text or "").splitlines()
+            if line.strip()]
+
+
+def _spec_word(phrase, text):
+    return bool(re.search(r"\b%s\b" % re.escape(str(phrase).lower()),
+                          str(text or "").lower()))
+
+
+def _spec_heat_ok(value):
+    """Rule 23: clean|flirty|spicy|extra|filthy|max, a bare 0-4, or
+    a word/N composite whose N is that word's level (filthy/4 and
+    max/4 pass; extreme/5 and spicy/4 fail; no arbitrary words)."""
+    value = str(value or "").strip()
+    if value in _SPEC_HEAT_WORDS:
+        return True
+    if re.fullmatch(r"[0-4]", value):
+        return True
+    match = re.fullmatch(r"([a-z]+)/([0-4])", value)
+    return bool(match and match.group(1) in _SPEC_HEAT_WORDS
+                and _SPEC_HEAT_WORDS[match.group(1)]
+                == int(match.group(2)))
+
+
+def validate_spec(text):
+    """Validate a FORMAT SPEC v2 paste against Jimi's 38 rules.
+
+    Returns a list of (rule_number, message) failures, sorted by
+    rule; empty means PASS. Hard fail on any miss: every rule that
+    can be checked is checked, even after earlier failures."""
+    text = str(text or "")
+    failures = []
+    lines = text.splitlines()
+
+    # STRUCTURE 1-5 -------------------------------------------------
+    if not lines or lines[0] != "##TITLE##":
+        _spec_fail(failures, 1, "nothing may precede ##TITLE##")
+    heading_at = {}
+    seen = []
+    for i, line in enumerate(lines):
+        match = re.fullmatch(r"##([A-Z]+)##", line)
+        if match:
+            name = match.group(1)
+            seen.append(name)
+            heading_at.setdefault(name, []).append(i)
+            if name not in SPEC_HEADINGS:
+                _spec_fail(failures, 2, "unknown heading ##%s##" % name)
+        elif "##" in line:
+            _spec_fail(failures, 2,
+                       "heading not exact/own-line: %r" % line.strip())
+    for name in SPEC_HEADINGS:
+        if name not in heading_at:
+            _spec_fail(failures, 2, "missing heading ##%s##" % name)
+        elif len(heading_at[name]) > 1:
+            _spec_fail(failures, 2, "repeated heading ##%s##" % name)
+    order = [SPEC_HEADINGS.index(n) for n in seen
+             if n in SPEC_HEADINGS]
+    if order != sorted(order) or len(set(seen)) != len(seen):
+        _spec_fail(failures, 3,
+                   "headings out of fixed order or repeated")
+    if not (text.endswith("##END##") or text.endswith("##END##\n")
+            or text.endswith("##END##\r\n")):
+        _spec_fail(failures, 4,
+                   "##END## must be the last line, nothing after it")
+    fields = {}
+    positions = sorted(
+        (idxs[0], name) for name, idxs in heading_at.items()
+        if name in SPEC_HEADINGS)
+    for pos, (idx, name) in enumerate(positions):
+        stop = (positions[pos + 1][0] if pos + 1 < len(positions)
+                else len(lines))
+        fields[name] = "\n".join(lines[idx + 1:stop]).strip("\n")
+    for name in SPEC_HEADINGS[:-1]:
+        if name in fields and not fields[name].strip():
+            _spec_fail(failures, 5,
+                       "##%s## is empty; an empty field holds a dash"
+                       % name)
+
+    def field(name):
+        return fields.get(name, "").strip()
+
+    def present(name):
+        value = field(name)
+        return value if value and value != "-" else ""
+
+    # CAST 6-10 -----------------------------------------------------
+    entries = []
+    for line in _spec_lines(field("CAST")):
+        if re.match(r"^[-*]?\s*(Female|Girl|Woman|Male|Man|"
+                    r"Narrator)\b", line) or not entries:
+            entries.append(line)
+        else:
+            entries[-1] += " " + line
+    markers = []
+    for entry in entries:
+        match = re.match(r"^[-*]?\s*(Female|Girl|Woman|Male|Man|"
+                         r"Narrator)\b", entry)
+        markers.append(match.group(1).lower() if match else "")
+    girl = entries[0] if entries else ""
+    man = entries[1] if len(entries) > 1 else ""
+    narrator = entries[2] if len(entries) > 2 else ""
+    if len(entries) < 3 or not (
+            markers[:1] and markers[0] in ("female", "girl", "woman")
+            and len(markers) > 1
+            and markers[1] in ("male", "man")
+            and len(markers) > 2 and markers[2] == "narrator"):
+        _spec_fail(failures, 6, "CAST needs girl, man, narrator "
+                                "entries in that order (minimum 3)")
+    if not re.match(r"^[-*]?\s*(Female|Girl|Woman)\b", girl) or \
+            not re.match(r"^[-*]?\s*(Male|Man)\b", man):
+        _spec_fail(failures, 7, "girl and man lines must begin with "
+                                "an explicit gender marker")
+    if girl:
+        low = girl.lower()
+        missing = []
+        if not re.search(r"\b[A-Z][a-z]+\b", girl.split(".", 1)[-1]):
+            missing.append("name")
+        if not re.search(r"\b(1[89]|[2-9]\d)\b", girl):
+            missing.append("adult age")
+        if not re.search(r"hair|eyes|skin|face|hoops|shirt|dress|"
+                         r"appearance", low):
+            missing.append("appearance top-down")
+        if not re.search(r"build|chest|thigh|slim|broad|tall|short|"
+                         r"long|small|large", low):
+            missing.append("build")
+        if not re.search(r"temperament|dry|understated|quiet|bold|"
+                         r"shy|calm|blunt|gentle|rough", low):
+            missing.append("temperament")
+        if "tic" not in low:
+            missing.append("tics")
+        if re.search(r"\b(walks|runs|kisses|touches|grabs|pushes|"
+                     r"pulls|undresses)\b", low):
+            missing.append("no action in the girl block")
+        if missing:
+            _spec_fail(failures, 8, "girl block missing: %s"
+                       % ", ".join(missing))
+    if man:
+        low = man.lower()
+        missing = []
+        if not re.search(r"\b[A-Z][a-z]+\b", man.split(".", 1)[-1]):
+            missing.append("name")
+        if not re.search(r"\b(1[89]|[2-9]\d)\b", man):
+            missing.append("adult age")
+        if not re.search(r"job|engineer|teacher|driver|cook|"
+                         r"mechanic|clerk|nurse|artist|writer|"
+                         r"stagehand|rigger|electrician|plumber", low):
+            missing.append("job")
+        if not re.search(r"scar|tattoo|forearm|beard|glasses|marker|"
+                         r"hands|jaw|brow", low):
+            missing.append("one physical marker")
+        adjectives = [w for w in re.findall(r"[a-z]+", low)
+                      if w in _SPEC_ADJECTIVES]
+        if len(set(adjectives)) < 3:
+            missing.append("three adjectives")
+        if not re.search(r"toward her|with her|to her|her\b.*"
+                         r"(talks|speaks|waits|listens)|behaves", low):
+            missing.append("how he behaves toward her")
+        if missing:
+            _spec_fail(failures, 9, "man block missing: %s"
+                       % ", ".join(missing))
+    if narrator:
+        low = narrator.lower()
+        missing = []
+        adjectives = [w for w in re.findall(r"[a-z]+", low)
+                      if w in _SPEC_ADJECTIVES]
+        if len(set(adjectives)) < 3:
+            missing.append("three adjectives")
+        if not re.search(r"tracks|reports|watches|notices|follows|"
+                         r"does\b", low):
+            missing.append("what they do")
+        if "never" not in low:
+            missing.append("the one thing they never do")
+        if missing:
+            _spec_fail(failures, 10, "narrator block missing: %s"
+                       % ", ".join(missing))
+
+    # FIELD SHAPE 11-21 ---------------------------------------------
+    title = field("TITLE")
+    if len(_spec_lines(title)) != 1 or not present("TITLE") or \
+            re.search(r"[:;!?|—–]|\s-\s", title) or \
+            len(title.split()) > 8:
+        _spec_fail(failures, 11, "TITLE is one plain line, no "
+                                 "subtitle, no wordplay")
+    setting = present("SETTING")
+    if not 1 <= len(_spec_lines(setting)) <= 3:
+        _spec_fail(failures, 12, "SETTING is 1-3 lines")
+    else:
+        low = setting.lower()
+        missing = []
+        if not re.search(r"location|flat|room|sofa|kitchen|house|"
+                         r"street|bar|hotel|car|garden|office", low):
+            missing.append("location")
+        if not re.search(r"props|blanket|glass|lamp|table|chair|"
+                         r"door|bed|phone|book", low):
+            missing.append("props")
+        if not re.search(r"hazard|risk|danger|ends|ending|broken|"
+                         r"locked|late", low):
+            missing.append("hazard")
+        if not re.search(r"sound|fridge|traffic|music|credits|hum|"
+                         r"rain|noise|silence", low):
+            missing.append("recurring sound")
+        if missing:
+            _spec_fail(failures, 12, "SETTING missing: %s"
+                       % ", ".join(missing))
+    purpose = present("PURPOSE")
+    if not 2 <= len(_spec_sentences(purpose)) <= 4:
+        _spec_fail(failures, 13, "PURPOSE is 2-4 sentences")
+    if re.search(r"[\"“”]", purpose):
+        _spec_fail(failures, 13, "PURPOSE carries no dialogue")
+    clothing = set(re.findall(
+        r"\b(shirt|dress|skirt|trousers|pants|jeans|belt|bra|"
+        r"underwear|shoes|boots|jacket|coat|hat)\b", purpose.lower()))
+    if len(clothing) >= 2:
+        _spec_fail(failures, 13, "PURPOSE carries no clothing list")
+    tags_raw = field("TAGS")
+    tag_entries = [t.strip() for t in tags_raw.split(",")]
+    if len(_spec_lines(tags_raw)) != 1 or not present("TAGS") or \
+            len(tag_entries) < 2 or not all(tag_entries):
+        _spec_fail(failures, 14, "TAGS is one comma line, standing "
+                                 "set before setting set")
+    focus = present("FOCUS")
+    if not 4 <= len(_spec_sentences(focus)) <= 6:
+        _spec_fail(failures, 15, "FOCUS is 4-6 sentences")
+    low = focus.lower()
+    missing = []
+    if "contradiction" not in low:
+        missing.append("contradiction")
+    if "damage" not in low or not re.search(
+            r"in order|first.*then|then.*finally", low):
+        missing.append("damage in order")
+    if "size" not in low:
+        missing.append("size beat")
+    if "prop" not in low:
+        missing.append("prop")
+    if "narrator tell" not in low and "tell:" not in low:
+        missing.append("narrator tell")
+    if missing:
+        _spec_fail(failures, 15, "FOCUS missing: %s"
+                   % ", ".join(missing))
+    beats = _spec_lines(field("BEATS")) if present("BEATS") else []
+    if not 6 <= len(beats) <= 10:
+        _spec_fail(failures, 16, "BEATS is 6-10 lines")
+    elif any(len(_spec_sentences(b)) > 2 or len(b.split()) > 30
+             for b in beats):
+        _spec_fail(failures, 16, "each BEAT is one rung, ascending")
+    optional = field("OPTIONAL")
+    if optional != "-" and (not present("OPTIONAL")
+                            or "," not in optional):
+        _spec_fail(failures, 17, "OPTIONAL is a comma list")
+    avoid = present("AVOID")
+    if not avoid or "," not in avoid:
+        _spec_fail(failures, 17, "AVOID is a comma list")
+    else:
+        marker = avoid.lower().find("setting-specific")
+        if marker < 0 or not avoid[:marker].strip(" ,"):
+            _spec_fail(failures, 17, "AVOID permanent entries come "
+                                     "before setting-specific")
+    twist = present("TWIST")
+    if not 3 <= len(_spec_sentences(twist)) <= 4:
+        _spec_fail(failures, 18, "TWIST is 3-4 sentences")
+    setting_words = set(re.findall(r"[a-z]{4,}", setting.lower()))
+    if twist and not (setting_words
+                      & set(re.findall(r"[a-z]{4,}", twist.lower()))):
+        _spec_fail(failures, 18, "TWIST is the SETTING hazard made "
+                                 "real")
+    if re.search(r"\b(dies|death|marries|marriage|pregnant|"
+                 r"moves away|divorce)\b", twist.lower()):
+        _spec_fail(failures, 18, "TWIST is nothing structural")
+    aftermath = _spec_sentences(present("AFTERMATH"))
+    if len(aftermath) != 3:
+        _spec_fail(failures, 19, "AFTERMATH is exactly 3 sentences")
+    elif not re.search(r"\b(ask|asks|whether|please|request)\b|\?",
+                       aftermath[-1].lower()):
+        _spec_fail(failures, 19, "AFTERMATH ends on a request, not "
+                                 "a conclusion")
+    if not 4 <= len(_spec_sentences(present("TONE"))) <= 6:
+        _spec_fail(failures, 20, "TONE is 4-6 sentences")
+    length_numbers = [int(n.replace(",", "")) for n in
+                      re.findall(r"\d[\d,]*", field("LENGTH"))]
+    if len(length_numbers) != 2 or \
+            length_numbers[1] < length_numbers[0]:
+        _spec_fail(failures, 21, "LENGTH is two numbers, target "
+                                 "then ceiling")
+
+    # ENUMS 22-28 ---------------------------------------------------
+    if field("MODE") not in ADVENTURE_MODES:
+        _spec_fail(failures, 22, "MODE must be bedtime, adventure, "
+                                 "or drift")
+    if not _spec_heat_ok(field("HEAT")):
+        _spec_fail(failures, 23, "HEAT must be clean/flirty/spicy/"
+                                 "extra/filthy/max, 0-4, or a "
+                                 "matching word/N composite")
+    choices = present("CHOICES")
+    tokens = [t.strip(",;") for t in choices.replace(",", " ").split()
+              if t.strip(",;")]
+    presets = [t for t in tokens if "=" not in t]
+    pairs = {}
+    for token in tokens:
+        if "=" in token:
+            key, _, value = token.partition("=")
+            if key.lower() in pairs:
+                _spec_fail(failures, 24, "CHOICES repeats %s=" % key)
+            pairs[key.lower()] = value
+    if len(presets) != 1 or presets[0] not in _SPEC_PRESETS:
+        _spec_fail(failures, 24, "CHOICES carries exactly one "
+                                 "preset: cozy, romantic, dark, "
+                                 "chaotic, or lore")
+    for preset in presets:
+        if preset not in _SPEC_PRESETS:
+            _spec_fail(failures, 27, "unknown preset %r rejects the "
+                                     "whole CHOICES line" % preset)
+    count = pairs.get("count", "")
+    if not re.fullmatch(r"[0-9]+", count) or \
+            not 3 <= int(count) <= 5:
+        _spec_fail(failures, 25, "CHOICES count must be 3-5")
+    drift = pairs.get("drift", "")
+    if not re.fullmatch(r"[0-9]+", drift) or \
+            not 30 <= int(drift) <= 45:
+        _spec_fail(failures, 25, "CHOICES drift must be 30-45")
+    if "alignment" in pairs and pairs["alignment"] not in (
+            "off", "low", "med", "high", "max"):
+        _spec_fail(failures, 25, "alignment must be "
+                                 "off/low/med/high/max")
+    if "heat" in pairs and not _spec_heat_ok(pairs["heat"]):
+        _spec_fail(failures, 23, "CHOICES heat= must obey the HEAT "
+                                 "enum")
+    for key, value in pairs.items():
+        if key in ("count", "drift", "alignment", "heat"):
+            continue
+        if key == "axis":
+            # axis=chaotic:2 / axis=chaotic pass; bare axis=2 fails.
+            name, _, weight = value.partition(":")
+            if not re.fullmatch(r"[a-z][a-z-]*", name):
+                _spec_fail(failures, 26, "bare axis=%s is unnamed; "
+                                         "use axis=name:value"
+                           % value)
+            elif weight and not (
+                    re.fullmatch(r"[0-5]", weight)
+                    or weight in ("off", "low", "med", "high",
+                                  "max")):
+                _spec_fail(failures, 26, "axis weight must be 0-5 "
+                                         "or off/low/med/high/max")
+        elif not (re.fullmatch(r"[0-5]", value)
+                  or value in ("off", "low", "med", "high", "max")):
+            _spec_fail(failures, 26, "axis %s must carry a numeric "
+                                     "0-5 or weight word" % key)
+    if not re.fullmatch(r"[0-9]+", field("MINUTES")) or \
+            int(field("MINUTES") or 0) <= 0:
+        _spec_fail(failures, 28, "MINUTES is a bare integer")
+
+    # OPTIONS 29-31 -------------------------------------------------
+    options_raw = field("OPTIONS")
+    options = []
+    if options_raw and options_raw != "-":
+        for chunk in re.split(r"[\n|]+", options_raw):
+            body = re.sub(r"^(?:\d+\s*[.)]|[-*•])\s*", "",
+                          chunk.strip()).strip()
+            if body:
+                options.append(body)
+    if options and "-" in _spec_lines(options_raw):
+        _spec_fail(failures, 30, "OPTIONS dash means none; it does "
+                                 "not mix with entries")
+    if len(options) > 8:
+        _spec_fail(failures, 29, "OPTIONS is at most 8 entries")
+    for option in options:
+        body = re.sub(r"\[[^\]]+\]\s*$", "", option).strip()
+        if "?" in option or len(body.split()) < 3 or re.match(
+                r"(?i)(what|why|how|when|where|who|does|do|is|are|"
+                r"can|could|would|will)\b", body):
+            _spec_fail(failures, 30, "each OPTION is a concrete "
+                                     "action, not a question: %r"
+                       % option)
+    tagged = [bool(re.search(r"\[[^\]]+\]\s*$", o)) for o in options]
+    if tagged and any(tagged) and not all(tagged):
+        _spec_fail(failures, 31, "OPTIONS entries are tagged or "
+                                 "bare consistently, no mixing")
+
+    # STORY 32-34 ---------------------------------------------------
+    story = present("STORY")
+    prose = re.sub(r"\*[^*]+\*|\"[^\"]+\"|“[^”]+”", " ", story)
+    present_verbs = len(re.findall(
+        r"\b(is|are|has|sits|rests|shifts|says|moves|laughs|looks|"
+        r"glows|runs|stands|waits|watches|holds|keeps)\b",
+        story.lower()))
+    past_verbs = len(re.findall(
+        r"\b(was|were|had|said|went|came|looked|smiled|turned)\b",
+        story.lower()))
+    if not story or re.search(r"\b(I|we|my|you|your)\b", prose) or \
+            not re.search(r"\b(she|her|he|his)\b", story.lower()) or \
+            past_verbs > present_verbs:
+        _spec_fail(failures, 32, "STORY is close third, present "
+                                 "tense")
+    asides = re.findall(r"\([^)]+\)", story)
+    if not asides or (beats and len(asides) > len(beats)):
+        _spec_fail(failures, 33, "STORY carries a narrator aside, "
+                                 "one per beat")
+    italic = list(re.finditer(r"\*[^*]+\*|_[^_]+_", story))
+    plain = [m for m in re.finditer(r"\"[^\"]+\"|“[^”]+”", story)
+             if not any(m.start() >= i.start()
+                        and m.end() <= i.end() for i in italic)]
+    girl_name = ""
+    man_name = ""
+    match = re.search(r"(?:Female|Girl|Woman)\.?\s+([A-Z][a-z]+)",
+                      girl)
+    if match:
+        girl_name = match.group(1).lower()
+    match = re.search(r"(?:Male|Man)\.?\s+([A-Z][a-z]+)", man)
+    if match:
+        man_name = match.group(1).lower()
+
+    def attributed(spans, words):
+        for span in spans:
+            window = story[max(0, span.start() - 60):
+                           span.end() + 60].lower()
+            if any(_spec_word(w, window) for w in words if w):
+                return True
+        return False
+
+    if not italic or not attributed(
+            italic, ("she", "her", girl_name)):
+        _spec_fail(failures, 34, "her dialogue is italic")
+    if not plain or not attributed(plain, ("he", "his", man_name)):
+        _spec_fail(failures, 34, "his dialogue is plain")
+
+    # CONSISTENCY 35-38 ---------------------------------------------
+    voice = present("VOICE")
+    banned = []
+    match = re.search(r"(?i)banned[:\s]+([^.;]+)", voice)
+    if match:
+        banned = [b.strip().lower() for b in
+                  re.split(r",|\band\b", match.group(1))
+                  if b.strip()]
+    for phrase in banned:
+        if _spec_word(phrase, story):
+            _spec_fail(failures, 35, "STORY uses VOICE-banned %r"
+                       % phrase)
+    avoid_entries = []
+    for part in re.split(r"(?i)setting-specific:?", avoid):
+        avoid_entries.extend(
+            e.strip().lower() for e in part.split(",") if e.strip())
+    for entry in avoid_entries:
+        phrase = re.sub(r"^(no|not|never)\s+", "", entry).strip()
+        if phrase and len(phrase.split()) <= 3 and \
+                _spec_word(phrase, story):
+            _spec_fail(failures, 35, "STORY contradicts AVOID %r"
+                       % entry)
+    tic_match = re.search(r"(?i)tics?(?: are|:)\s*([^.;]+)", girl)
+    if tic_match and re.search(
+            r"\b(never|no longer|does not|doesn't)\b[^.]*\b(%s)\b"
+            % "|".join(re.findall(r"[a-z]{4,}",
+                                  tic_match.group(1).lower())
+                       or ["zzz"]), story.lower()):
+        _spec_fail(failures, 35, "STORY contradicts CAST tics")
+    if len(length_numbers) == 2 and \
+            re.fullmatch(r"[0-9]+", field("MINUTES")) and \
+            int(field("MINUTES")) > 0:
+        wpm = length_numbers[0] / int(field("MINUTES"))
+        if wpm > 200:
+            _spec_fail(failures, 36, "MINUTES/LENGTH imply %.0f wpm, "
+                                     "above 200" % wpm)
+    beats_optional = (" ".join(beats) + " " + optional).lower()
+    unused = []
+    for tag in tag_entries:
+        words = [w for w in re.findall(r"[a-z]+", tag.lower())
+                 if len(w) > 2]
+        if not words or not all(_spec_word(w, beats_optional)
+                                for w in words):
+            unused.append(tag)
+    if unused:
+        _spec_fail(failures, 37, "TAGS not used in BEATS or "
+                                 "OPTIONAL: %s" % ", ".join(unused))
+    if re.search(r"\bromance\b|\bromantic\b", avoid.lower()):
+        romance = re.findall(
+            r"\b(love|loving|romantic|tender|darling|sweetheart|"
+            r"lovely|heartfelt)\b",
+            (voice + " " + present("TONE")).lower())
+        if romance:
+            _spec_fail(failures, 38, "romance vocabulary in VOICE "
+                                     "or TONE where AVOID bans it: "
+                                     "%s" % ", ".join(sorted(
+                                         set(romance))))
+    return sorted(failures)
+
+
+def format_spec_validation(failures):
+    """PASS, or FAIL with numbered rule lines (HEURISTIC marked)."""
+    if not failures:
+        return "PASS"
+    lines = ["FAIL (%d)" % len(failures)]
+    for rule, message in failures:
+        lines.append("Rule %d%s: %s" % (
+            rule, " HEURISTIC" if rule in SPEC_HEURISTIC_RULES
+            else "", message))
+    return "\n".join(lines)
 
 
 def _menu_heading(ui, say, title):
@@ -9922,6 +10522,13 @@ def parse_args(argv=None):
     parser.add_argument("--fork", metavar="STORY",
                         help="fork STORY at its spoken point into a "
                              "new draft and continue the fork")
+    parser.add_argument("--validate-spec", nargs="?", const="-",
+                        default=None, metavar="FILE",
+                        help="pre-accept validator: check a FORMAT "
+                             "SPEC v2 file (or stdin with no FILE / "
+                             "-) against the 38 rules; prints PASS "
+                             "or a numbered FAIL list, exit 0/1; "
+                             "starts nothing")
     return parser.parse_args(argv)
 
 
@@ -9938,6 +10545,19 @@ def main(argv=None):
     args = parse_args(argv)
     if args.menu:
         raise BedtimeError("--menu must be used by itself.")
+    if getattr(args, "validate_spec", None) is not None:
+        if args.validate_spec == "-":
+            spec_text = sys.stdin.read()
+        else:
+            try:
+                spec_text = Path(args.validate_spec).expanduser(
+                    ).read_text(encoding="utf-8")
+            except OSError as exc:
+                raise BedtimeError(
+                    "Cannot read --validate-spec file: %s" % exc)
+        failures = validate_spec(spec_text)
+        print(format_spec_validation(failures))
+        return 1 if failures else 0
     if args.check:
         return check()
     if args.resume and args.new:
