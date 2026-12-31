@@ -630,12 +630,18 @@ def services_menu():
 
 
 def doctor():
-    """One pasteable read-only screen: probed status + ai-gpu."""
+    """One pasteable read-only screen: probed status, stale/missing
+    self-check, + ai-gpu. Restarts stay in Services (Jimi, 2026-12-30)."""
     st = probe_all()
     print()
     print(section_bar("DOCTOR"))
     for line in header_lines(st, get_models())[0]:
         print(line)
+    print(divider())
+    ok, problems = self_check()
+    print("self-check: %s" % ("OK - no stale sections" if ok else "STALE"))
+    for problem in problems:
+        print("  " + problem)
     print(divider())
     return run(["ai-gpu"])
 
@@ -750,11 +756,9 @@ SUBMENUS = {
         ("C", "Card Manager", "card-manager"),
         ("F", "Fine-Tune", "fine-tune"),
     ]),
+    # Trimmed 2026-12-30: no duplicates of Status/Services entries.
     "tools": ("SYSTEM TOOLS", [
-        ("S", "SillyTavern only", "tavern"),
-        ("K", "Kokoro Toggle", "kokoro"),
         ("M", "Missing Models Report", "missing"),
-        ("G", "GPU Status", "status"),
     ]),
 }
 

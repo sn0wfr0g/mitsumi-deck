@@ -354,10 +354,7 @@ class SmokeEveryPathTests(unittest.TestCase):
             ("cards", "2"): ["ai-makecard"],
             ("cards", "3"): ["ai-innkeeper"],
             ("cards", "4"): None,               # fine-tune: honest no
-            ("tools", "1"): ["ai-st"],
-            ("tools", "2"): ["ai-kok"],
-            ("tools", "3"): ["ai-import", "--missing"],
-            ("tools", "4"): ["ai-gpu"],
+            ("tools", "1"): ["ai-import", "--missing"],
         }
         entry_number = {"manage": "6", "cards": "8", "tools": "15"}
         for (sub, num), argv in expected.items():
