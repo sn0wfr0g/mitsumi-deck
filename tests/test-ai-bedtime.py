@@ -3839,6 +3839,132 @@ class PhoneAdventureTests(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
 
+    def test_advanced_status_payload(self):
+        with tempfile.TemporaryDirectory() as td:
+            story = self.pending_story(td)
+            controls = bed.Controls(60)
+            data = bed.phone_adventure_status(story, controls=controls)
+            axes = {a["name"]: a for a in data["axes"]}
+            self.assertEqual(axes["direction"]["weight"], 2)
+            self.assertTrue(axes["direction"]["on"])
+            self.assertEqual(axes["alignment"]["range"],
+                             "kind to wicked")
+            self.assertEqual(data["preset_groups"]["range"],
+                             ["cozy", "romantic", "dark", "chaotic",
+                              "lore"])
+            self.assertEqual(data["preset_groups"]["heat"],
+                             ["flirty", "spicy", "extra", "filthy"])
+            self.assertIn("dark", data["presets"])
+            self.assertEqual(data["choice_count"], 4)
+            self.assertEqual(data["drift_timeout"], 60)
+            self.assertEqual(data["ambience"], controls.ambience)
+            self.assertEqual(data["ambiences"],
+                             ["off", "rain", "train", "city"])
+            self.assertIn(data["voices_mode"], ("auto", "manual"))
+
+    def test_advanced_actions_persist(self):
+        with tempfile.TemporaryDirectory() as td:
+            story = self.pending_story(td)
+            controls = bed.Controls(60)
+            with unittest.mock.patch.object(bed, "BASE_DIR", Path(td)):
+                out = bed.apply_phone_control(
+                    story, controls, "choices_axis",
+                    {"axis": "intensity", "weight": 3})
+                axes = {a["name"]: a
+                        for a in out["adventure"]["axes"]}
+                self.assertEqual(axes["intensity"]["weight"], 3)
+                self.assertTrue(axes["intensity"]["on"])
+                # On/off independent of weight.
+                out = bed.apply_phone_control(
+                    story, controls, "choices_axis",
+                    {"axis": "intensity", "on": False})
+                axes = {a["name"]: a
+                        for a in out["adventure"]["axes"]}
+                self.assertFalse(axes["intensity"]["on"])
+                self.assertEqual(axes["intensity"]["weight"], 3)
+                # Weight 0 turns the axis off; a new axis can be born.
+                bed.apply_phone_control(
+                    story, controls, "choices_axis",
+                    {"axis": "mystery", "weight": 0})
+                adv = bed.adventure_state(story)
+                self.assertFalse(adv["axes"]["mystery"]["on"])
+                out = bed.apply_phone_control(
+                    story, controls, "choices_preset", "dark")
+                self.assertEqual(out["adventure"]["heat"], "spicy")
+                axes = {a["name"]: a
+                        for a in out["adventure"]["axes"]}
+                self.assertEqual(axes["alignment"]["weight"], 3)
+                out = bed.apply_phone_control(
+                    story, controls, "choice_count", 5)
+                self.assertEqual(out["adventure"]["choice_count"], 5)
+                out = bed.apply_phone_control(
+                    story, controls, "drift_timeout", 0)
+                self.assertEqual(out["adventure"]["drift_timeout"], 0)
+                out = bed.apply_phone_control(
+                    story, controls, "ambience", "rain")
+                self.assertEqual(out["adventure"]["ambience"], "rain")
+                self.assertEqual(out["ambience"], "rain")
+                out = bed.apply_phone_control(
+                    story, controls, "voices_mode", "manual")
+                self.assertEqual(out["adventure"]["voices_mode"],
+                                 "manual")
+                self.assertEqual(out["voices_mode"], "manual")
+                self.assertEqual(controls.voices_mode, "manual")
+                self.assertEqual(story.voices_mode(), "manual")
+            # Persisted to the story state file, not just memory.
+            saved = json.loads(
+                (story.dir / "state.json").read_text())
+            self.assertEqual(
+                saved["adventure"]["choice_count"], 5)
+            self.assertEqual(saved["adventure"]["drift_timeout"], 0)
+            self.assertEqual(saved["voices_mode"], "manual")
+
+    def test_advanced_actions_validate(self):
+        with tempfile.TemporaryDirectory() as td:
+            story = self.pending_story(td)
+            controls = bed.Controls(60)
+            bad = [
+                ("choices_axis", {"axis": "intensity", "weight": 4}),
+                ("choices_axis", {"axis": "intensity", "weight": -1}),
+                ("choices_axis", {"axis": "intensity",
+                                  "weight": True}),
+                ("choices_axis", {"axis": "intensity", "on": "yes"}),
+                ("choices_axis", {"axis": "intensity"}),
+                ("choices_axis", {"axis": "bad name!", "weight": 1}),
+                ("choices_axis", "intensity"),
+                ("choices_preset", "nope"),
+                ("choices_preset", ""),
+                ("choice_count", 2),
+                ("choice_count", 6),
+                ("choice_count", "4"),
+                ("drift_timeout", -5),
+                ("drift_timeout", 99999),
+                ("drift_timeout", 1.5),
+                ("ambience", "thunder"),
+                ("voices_mode", "sometimes"),
+            ]
+            before = json.dumps(bed.adventure_state(story),
+                                sort_keys=True, default=str)
+            for action, value in bad:
+                with self.assertRaises(ValueError, msg=(action, value)):
+                    bed.apply_phone_control(story, controls,
+                                            action, value)
+            after = json.dumps(bed.adventure_state(story),
+                               sort_keys=True, default=str)
+            self.assertEqual(before, after)
+
+    def test_advanced_html_collapsed_and_poll_safe(self):
+        html = bed.PHONE_HTML
+        self.assertIn("<details id=advanced>", html)
+        self.assertNotIn("<details id=advanced open", html)
+        for needle in ("Advanced choice controls", "choices_axis",
+                       "choices_preset", "choice_count",
+                       "drift_timeout", "voices_mode", "advDirty",
+                       "renderAdvanced", "Range presets",
+                       "Heat presets", "Drift auto-pick",
+                       "Character voices"):
+            self.assertIn(needle, html)
+
 
 class ChoiceGroundingTests(unittest.TestCase):
     """Choices must continue THIS scene, not free-associate."""

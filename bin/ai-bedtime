@@ -6432,12 +6432,19 @@ width:100%;border-radius:12px;border:1px solid #334;background:#171d33;color:#df
 label{display:block;margin-top:16px;opacity:.8}
 .choice{min-height:76px;text-align:left;font-size:20px;line-height:1.35}
 .choice .tags{display:block;font-size:14px;color:#ff5fa2;margin-top:4px}
-.chip{width:auto;padding:12px 18px;border-radius:999px}
+.chip{width:auto;padding:12px 18px;border-radius:999px;min-height:52px}
 .chip.on{background:#5b2a86;border-color:#ff5fa2}
 .dial label{margin-top:10px}.dial input{padding:0}
+details{margin:14px 0;border:1px solid #334;border-radius:12px;padding:6px 14px}
+summary{font-size:19px;padding:16px 4px;min-height:32px;cursor:pointer}
+.axis label{margin-top:12px}.axis input[type=range]{padding:0;height:48px}
+.axis .row{align-items:center}.axis .row input{flex:1}
+.axis .row button{flex:0 0 auto;width:auto}
 button:disabled{opacity:.45}</style></head><body>
 <h1>MiTSUMi bedtime</h1><div id=s>loading…</div>
 <div id=adv></div>
+<details id=advanced><summary>Advanced choice controls</summary>
+<div id=advctl></div></details>
 <div class=row><button onclick="c('pause')">Pause</button>
 <button onclick="c('resume')">Resume</button></div>
 <div class=row><button onclick="c('rewind',5)">Rewind 5 min</button>
@@ -6465,7 +6472,7 @@ button:disabled{opacity:.45}</style></head><body>
  onchange="c('voices',this.checked)"> Character voices</label>
 <script>
 const t=new URLSearchParams(location.search).get('t');
-let busy=false,lastDecision=null,advSig='';
+let busy=false,lastDecision=null,advSig='',advCtlSig='',advDirty=false;
 async function c(a,v){if(busy)return;busy=true;
  document.querySelectorAll('#adv button').forEach(b=>b.disabled=true);
  try{await fetch('/api/control?t='+encodeURIComponent(t),
@@ -6531,8 +6538,65 @@ function renderAdv(a){if(!a)return;
    s.value=d.value;s.onchange=()=>c('dial',
     {name:a.isolated,dial:d.name,value:Number(s.value)});
    wrap.appendChild(s);box.appendChild(wrap)})}}
+function sliderRow(labelText,min,max,step,value,onchange,fmt){
+ let wrap=el('div',null,'axis');
+ let lab=el('label',labelText+': '+fmt(value));wrap.appendChild(lab);
+ let s=el('input');s.type='range';s.min=min;s.max=max;s.step=step;
+ s.value=Math.max(min,Math.min(max,value));
+ s.oninput=()=>{advDirty=true;lab.textContent=labelText+': '+fmt(Number(s.value))};
+ s.onchange=()=>{advDirty=false;onchange(Number(s.value))};
+ s.onpointerup=()=>{setTimeout(()=>{advDirty=false},400)};
+ wrap.appendChild(s);return wrap}
+function chipRow(names,current,onclick){
+ let row=el('div');names.forEach(n=>{
+  let b=el('button',n,'chip'+(n===current?' on':''));
+  b.onclick=()=>onclick(n);row.appendChild(b)});return row}
+function renderAdvanced(a){if(!a||advDirty)return;
+ let sig=JSON.stringify([a.axes,a.heat,a.choice_count,a.drift_timeout,
+  a.ambience,a.voices_mode,a.presets]);
+ if(sig===advCtlSig)return;advCtlSig=sig;
+ let box=document.getElementById('advctl');box.replaceChildren();
+ let groups=a.preset_groups||{};
+ box.appendChild(el('label','Range presets'));
+ box.appendChild(chipRow(groups.range||[],null,
+  n=>c('choices_preset',n)));
+ box.appendChild(el('label','Heat presets'));
+ box.appendChild(chipRow(groups.heat||[],a.heat,
+  n=>c('choices_preset',n)));
+ let levels=a.heat_levels||['clean'];
+ box.appendChild(sliderRow('Heat',0,levels.length-1,1,
+  Math.max(0,levels.indexOf(a.heat)),
+  v=>c('heat',levels[v]),v=>levels[v]||v));
+ box.appendChild(el('label','Choice axes (weight 0–3, how often '+
+  'each drives a choice)'));
+ (a.axes||[]).forEach(ax=>{
+  let capped=ax.weight>3;
+  let row=sliderRow(ax.name+(ax.range?' · '+ax.range:''),
+   0,3,1,ax.weight,
+   v=>c('choices_axis',{axis:ax.name,weight:v}),
+   v=>String(v)+(capped&&v===ax.weight?
+    ' (preset weight; slider caps at 3)':''));
+  let tog=el('button',ax.on?'on':'off','chip'+(ax.on?' on':''));
+  tog.onclick=()=>c('choices_axis',{axis:ax.name,on:!ax.on});
+  let line=el('div',null,'row');
+  line.append(row.querySelector('input'),tog);
+  row.appendChild(line);box.appendChild(row)});
+ box.appendChild(el('label','Choices per decision'));
+ box.appendChild(chipRow(['3','4','5'],String(a.choice_count),
+  n=>c('choice_count',Number(n))));
+ box.appendChild(sliderRow('Drift auto-pick',0,180,15,
+  a.drift_timeout||0,v=>c('drift_timeout',v),
+  v=>v===0?'off':v+'s'));
+ box.appendChild(el('label','Ambience'));
+ box.appendChild(chipRow(a.ambiences||['off','rain','train','city'],
+  a.ambience,n=>c('ambience',n)));
+ box.appendChild(el('label','Character voices'));
+ box.appendChild(chipRow(['auto','manual'],a.voices_mode,
+  n=>c('voices_mode',n)));
+ box.appendChild(el('div','auto assigns voices as characters appear; '+
+  'manual = narrator reads everyone you have not assigned.'))}
 async function refresh(){try{let r=await fetch('/api/status?t='+encodeURIComponent(t));
- let d=await r.json();renderAdv(d.adventure);
+ let d=await r.json();renderAdv(d.adventure);renderAdvanced(d.adventure);
  document.getElementById('s').textContent=(d.paused?'Paused · ':'')+
   d.minutes_left+' min left · '+d.style+' · '+d.narrator+' · ambience '+d.ambience+
   (d.tags?' · tags: '+d.tags:'');
@@ -6578,12 +6642,24 @@ def phone_buzz_enabled(story):
     return adv["mode"] == "adventure"
 
 
-def phone_adventure_status(story, now=None):
+# Advanced phone controls: preset chips in two groups (aliases like
+# extra-spicy/lore-hound stay terminal-only). Heat presets are the
+# NSFW ladder; clean lives on the heat slider's zero end.
+PHONE_PRESET_GROUPS = {
+    "range": ["cozy", "romantic", "dark", "chaotic", "lore"],
+    "heat": ["flirty", "spicy", "extra", "filthy"],
+}
+
+
+def phone_adventure_status(story, now=None, controls=None):
     """Adventure/isolate slice of phone status (phase 2a).
 
     Pure read: polling this never picks, rerolls, or advances the
     story. A disconnected phone simply stops polling; the writer
-    gate keeps waiting at the decision (drift auto-pick aside)."""
+    gate keeps waiting at the decision (drift auto-pick aside).
+    Advanced-controls state (axes/presets/count/drift/ambience/
+    voices_mode) rides along so the phone sliders render from the
+    same payload; ambience/voices_mode mirror the top-level fields."""
     now = time.time() if now is None else now
     with story.lock:
         adv = adventure_state(story)
@@ -6622,6 +6698,28 @@ def phone_adventure_status(story, now=None):
             drift_left = max(0, round(
                 adv["drift_timeout"] -
                 (now - float(pending.get("presented_at") or now))))
+        axes = []
+        for name in sorted(adv["axes"]):
+            axis = adv["axes"][name]
+            if not isinstance(axis, dict):
+                continue
+            try:
+                weight = int(axis.get("weight", 0))
+            except (TypeError, ValueError):
+                weight = 0
+            axes.append({
+                "name": name,
+                "weight": weight,
+                "on": bool(axis.get("on", weight > 0)),
+                "range": str(axis.get("range") or ""),
+            })
+        if controls is not None:
+            with controls.lock:
+                ambience = controls.ambience
+        else:
+            ambience = load_preferences().get("ambience")
+            if ambience not in AMBIENCES:
+                ambience = "off"
         return {
             "mode": adv["mode"],
             "heat": adv["heat"],
@@ -6631,8 +6729,18 @@ def phone_adventure_status(story, now=None):
             "decision_id": pending.get("decision_id"),
             "choices": choices,
             "choice_log_len": len(adv.get("choice_log") or []),
+            "choice_count": max(3, min(5, int(
+                adv.get("choice_count") or 4))),
             "drift_timeout": adv["drift_timeout"],
             "drift_left": drift_left,
+            "axes": axes,
+            "presets": [name for group in PHONE_PRESET_GROUPS.values()
+                        for name in group],
+            "preset_groups": {k: list(v) for k, v in
+                              PHONE_PRESET_GROUPS.items()},
+            "ambience": ambience,
+            "ambiences": list(AMBIENCES),
+            "voices_mode": story.voices_mode(),
             "isolated": isolated,
             "cast": cast,
             "dials": dials,
@@ -6673,9 +6781,11 @@ def apply_phone_control(story, controls, action, value):
         with controls.lock:
             controls.volume = min(1.0, max(0.0, float(value)))
     elif action == "ambience":
-        if value in AMBIENCES:
-            with controls.lock:
-                controls.ambience = value
+        if value not in AMBIENCES:
+            raise ValueError("ambience is one of: %s"
+                             % "/".join(AMBIENCES))
+        with controls.lock:
+            controls.ambience = value
     elif action == "style":
         if value in STYLES:
             story.set_style(value)
@@ -6747,11 +6857,66 @@ def apply_phone_control(story, controls, action, value):
         with story.lock:
             adventure_state(story)["phone_buzz"] = bool(value)
             story.save_state()
+    elif action == "choices_axis":
+        # Advanced slider: {axis, weight 0-3} and/or {axis, on bool}.
+        if not isinstance(value, dict):
+            raise ValueError("choices_axis needs {axis, weight|on}")
+        axis = re.sub(r"\s+", "-",
+                      str(value.get("axis") or value.get("name") or "")
+                      .strip().lower())
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", axis):
+            raise ValueError("axis name is letters/numbers/dashes")
+        weight, on = value.get("weight"), value.get("on")
+        if weight is None and on is None:
+            raise ValueError("choices_axis needs weight and/or on")
+        if weight is not None and (isinstance(weight, bool)
+                                   or not isinstance(weight, int)
+                                   or not 0 <= weight <= 3):
+            raise ValueError("axis weight is 0-3")
+        if on is not None and not isinstance(on, bool):
+            raise ValueError("axis on is true/false")
+        # Weight first (it implies on/off), explicit on wins after.
+        define_axis(story, axis, weight=weight, on=on)
+    elif action == "choices_preset":
+        name = value.get("preset") or value.get("name") \
+            if isinstance(value, dict) else value
+        name = str(name or "").strip().lower().replace(" ", "-")
+        if name not in CHOICE_PRESETS:
+            raise ValueError("unknown preset %r; presets: %s" % (
+                name, ", ".join(sorted(CHOICE_PRESETS))))
+        apply_choice_preset(story, name)
+    elif action == "choice_count":
+        count = value.get("count") if isinstance(value, dict) else value
+        if isinstance(count, bool) or not isinstance(count, int) \
+                or not 3 <= count <= 5:
+            raise ValueError("choice count is 3-5")
+        with story.lock:
+            adventure_state(story)["choice_count"] = count
+            story.save_state()
+    elif action == "drift_timeout":
+        seconds = value.get("seconds") if isinstance(value, dict) \
+            else value
+        if isinstance(seconds, bool) \
+                or not isinstance(seconds, (int, float)) \
+                or int(seconds) != seconds \
+                or not 0 <= seconds <= 3600:
+            raise ValueError("drift timeout is 0-3600 seconds")
+        with story.lock:
+            adventure_state(story)["drift_timeout"] = int(seconds)
+            story.save_state()
+    elif action == "voices_mode":
+        mode = value.get("mode") if isinstance(value, dict) else value
+        if str(mode or "").strip().lower() not in VOICE_MODES:
+            raise ValueError("voices mode is auto or manual")
+        mode = story.set_voices_mode(mode)
+        with controls.lock:
+            controls.voices_mode = mode
     else:
         raise ValueError("unknown action")
     if action not in ("pick", "insert", "reroll", "undo", "isolate",
                       "dial", "heat", "heat_step", "adventure_mode",
-                      "phone_buzz"):
+                      "phone_buzz", "choices_axis", "choices_preset",
+                      "choice_count", "drift_timeout"):
         controls.remember()
     return phone_status(story, controls)
 
@@ -6775,7 +6940,7 @@ def phone_status(story, controls):
     data["voice_options"] = ["narrator", "auto"] + \
         [blend for _name, blend in blends] + all_voices
     data["chapters"] = story.chapters()
-    data["adventure"] = phone_adventure_status(story)
+    data["adventure"] = phone_adventure_status(story, controls=controls)
     return data
 
 
