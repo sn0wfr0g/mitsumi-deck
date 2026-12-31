@@ -3373,7 +3373,7 @@ class AdventureTests(unittest.TestCase):
             bed.isolate_character(story, "Mara")
             bed.set_dial(story, "Mara", "alignment", -5, slam=True)
             prompt = bed.build_choice_prompt(story)
-            self.assertIn("Heat level", prompt)
+            self.assertIn("INTENSITY CALIBRATION", prompt)
             self.assertIn("spicy", prompt)
             self.assertIn("Mara", prompt)
             self.assertIn("her move", prompt)
@@ -4053,6 +4053,156 @@ class ChoiceGroundingTests(unittest.TestCase):
                                 for c in choices))
             self.assertFalse(any("Atlantis" in c["text"]
                                  for c in choices))
+
+
+class OptionsCalibrationTests(unittest.TestCase):
+    """Dec 31 2026: choices bounced tame<->guro with no middle, and
+    Jimi wants ##OPTIONS## one-shot sets he writes himself."""
+
+    def make_story(self, td, tags=""):
+        story = bed.Story(
+            Path(td) / "s",
+            {"seed": "Mara keeps the lighthouse", "spoken_chars": 0,
+             "tags": tags},
+            "Mara trimmed the lamp while Jon watched the harbor.")
+        story.dir.mkdir(parents=True)
+        story.story_path.touch()
+        story.save_state()
+        bed.set_mode(story, "adventure")
+        return story
+
+    def test_heat_span_adjacent_never_extremes(self):
+        self.assertEqual(bed.heat_span("clean", 4),
+                         ["clean", "clean", "clean", "flirty"])
+        self.assertEqual(bed.heat_span("spicy", 4),
+                         ["flirty", "spicy", "spicy", "extra"])
+        self.assertEqual(bed.heat_span("filthy", 4),
+                         ["extra", "filthy", "filthy", "filthy"])
+        self.assertEqual(bed.heat_span("flirty", 3),
+                         ["clean", "flirty", "spicy"])
+
+    def test_prompt_carries_scale_and_avoid_extremes(self):
+        with tempfile.TemporaryDirectory() as td:
+            story = self.make_story(td)
+            bed.set_heat(story, "spicy")
+            prompt = bed.build_choice_prompt(story)
+            self.assertIn("INTENSITY CALIBRATION", prompt)
+            for level in bed.HEAT_LEVELS:
+                self.assertIn("- %s:" % level, prompt)
+            self.assertIn("flirty, spicy, spicy, extra", prompt)
+            self.assertIn("AVOID EXTREMES", prompt)
+            self.assertIn("filthy never means violent", prompt)
+            self.assertFalse(bed.dark_extremes_requested(story))
+            # Filthy heat alone still never requests gore.
+            bed.set_heat(story, "filthy")
+            self.assertFalse(bed.dark_extremes_requested(story))
+            self.assertIn("AVOID EXTREMES",
+                          bed.build_choice_prompt(story))
+
+    def test_dark_axis_or_tags_allow_extremes(self):
+        with tempfile.TemporaryDirectory() as td:
+            story = self.make_story(td)
+            bed.define_axis(story, "dark", weight=1)
+            self.assertFalse(bed.dark_extremes_requested(story))
+            bed.define_axis(story, "dark", weight=2)
+            self.assertTrue(bed.dark_extremes_requested(story))
+            prompt = bed.build_choice_prompt(story)
+            self.assertNotIn("AVOID EXTREMES", prompt)
+            self.assertIn("weighted dark", prompt)
+        with tempfile.TemporaryDirectory() as td:
+            story = self.make_story(td, tags="dark, harbor")
+            self.assertTrue(bed.dark_extremes_requested(story))
+            story.set_tags("no gore, cozy")
+            self.assertFalse(bed.dark_extremes_requested(story))
+
+    def test_parse_user_options_lines_pipes_tags_cap(self):
+        options = bed.parse_user_options(
+            "1. Ask her to stay [bold · flirty]\n"
+            "- Walk her home\n"
+            "Tell her the truth [filthy] | Say nothing\n")
+        self.assertEqual([o["text"] for o in options],
+                         ["Ask her to stay", "Walk her home",
+                          "Tell her the truth", "Say nothing"])
+        self.assertEqual(options[0]["tags"], ["bold", "flirty"])
+        self.assertEqual(bed.parse_user_options("-"), [])
+        self.assertEqual(bed.parse_user_options(""), [])
+        many = bed.parse_user_options(
+            " | ".join("option %d" % i for i in range(12)))
+        self.assertEqual(len(many), 8)
+
+    def test_options_consumed_once_then_generation_resumes(self):
+        with tempfile.TemporaryDirectory() as td:
+            story = self.make_story(td)
+            bed.set_next_options(
+                story, "Kiss Mara [bold] | Pour Jon tea | "
+                       "Climb to the lamp | Stay | Leave | "
+                       "Sing | Dance | Hide | Extra beyond cap")
+            calls = []
+            def fake_http(method, url, payload, timeout=None):
+                calls.append(payload)
+                return {"results": [{"text":
+                    "1. Ask Mara about the lamp [cozy]\n"
+                    "2. Check the harbor light [bold]\n"
+                    "3. Pour Jon tea [gentle]\n"}]}
+            with unittest.mock.patch.object(bed, "http_json",
+                                            fake_http):
+                first = bed.generate_choices(story)
+                self.assertEqual(len(first), 8)  # cap, verbatim
+                self.assertEqual(first[0],
+                                 {"text": "Kiss Mara",
+                                  "tags": ["bold"]})
+                self.assertEqual(calls, [])  # no model call
+                self.assertIsNone(
+                    bed.adventure_state(story)["next_options"])
+                second = bed.generate_choices(story)
+                self.assertEqual(len(calls), 1)  # generation back
+                self.assertEqual(second[0]["text"],
+                                 "Ask Mara about the lamp")
+
+    def test_quickfire_and_live_options_paths(self):
+        idea, quick = bed.parse_quickfire(
+            "##TITLE## Lantern ##OPTIONS##\nKiss Mara [bold]\n"
+            "Pour tea\n##END##")
+        self.assertEqual(quick["title"], "Lantern")
+        self.assertIn("Kiss Mara", quick["options"])
+        with tempfile.TemporaryDirectory() as td:
+            story = self.make_story(td)
+            out = bed.apply_live_field(story, None, "options",
+                                       quick["options"])
+            self.assertIn("queued (2)", out)
+            self.assertEqual(
+                [o["text"] for o in
+                 bed.adventure_state(story)["next_options"]],
+                ["Kiss Mara", "Pour tea"])
+            # Live command: show, replace via pipes, clear.
+            self.assertIn("Kiss Mara", bed.apply_adventure_command(
+                story, None, "/options"))
+            out = bed.apply_adventure_command(
+                story, None, "/options Stay [cozy] | Go")
+            self.assertIn("queued (2)", out)
+            self.assertIn("cleared", bed.apply_adventure_command(
+                story, None, "/options clear"))
+            self.assertIsNone(
+                bed.adventure_state(story)["next_options"])
+            self.assertIn("usage:", bed.apply_adventure_command(
+                story, None, "/options"))
+
+    def test_live_paste_options_keeps_lines(self):
+        with tempfile.TemporaryDirectory() as td:
+            story = self.make_story(td)
+            read_fd, write_fd = os.pipe()
+            os.write(write_fd, b"##OPTIONS##\nKiss Mara [bold]\n"
+                               b"Pour Jon tea\nClimb to the lamp\n")
+            os.close(write_fd)
+            self.addCleanup(os.close, read_fd)
+            reader = bed._PasteLineReader(read_fd)
+            with contextlib.redirect_stdout(io.StringIO()):
+                bed.tag_input_loop(story, threading.Event(),
+                                   io.StringIO(""), reader=reader)
+            self.assertEqual(
+                [o["text"] for o in
+                 bed.adventure_state(story)["next_options"]],
+                ["Kiss Mara", "Pour Jon tea", "Climb to the lamp"])
 
 
 if __name__ == "__main__":

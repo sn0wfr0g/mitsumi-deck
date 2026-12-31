@@ -1,0 +1,998 @@
+#!/usr/bin/env python3
+"""ai-library -- MiTSUMi library manager.
+
+One manager over everything saved on selekta: prompts, stories,
+characters, tags, presets, voice blends. Browsing never starts
+generation; Use is always explicit and prints (or, with --run,
+launches) the exact command.
+
+Personal content is read at runtime from ~/ai/... and never bundled
+with this code. Manager state (favorites, usage) lives in its own
+state file, not inside the content.
+
+Roots (flag > env > default):
+  prompts    --prompts-dir    AI_PROMPT_DIR     ~/ai/prompts
+  stories    --bedtime-dir    AI_BEDTIME_DIR    ~/ai/bedtime
+  characters --characters-dir AI_CHARACTERS_DIR ~/ai/characters
+  tags       --tags-dir       AI_TAGS_DIR       ~/ai/tags
+  presets    --presets-dir    AI_PRESETS_DIR    ~/ai/presets
+  blends     --prefs-file     AI_PREFS_FILE     ~/ai/bedtime/preferences.json
+  state      --state-file     AI_LIBRARY_STATE  ~/ai/library-state.json
+  trash      --trash-dir      AI_TRASH_DIR      ~/ai/.trash
+Missing roots are empty sections, never a crash.
+"""
+import argparse
+import difflib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+from pathlib import Path
+
+TYPES = ("prompt", "story", "character", "tag", "preset", "blend")
+TYPE_ALIASES = {"prompts": "prompt", "stories": "story",
+                "characters": "character", "tags": "tag",
+                "presets": "preset", "blends": "blend", "all": None}
+FORMAT_FIELDS = ("TITLE", "CAST", "SETTING", "PURPOSE", "TAGS", "FOCUS",
+                 "VOICE", "BEATS", "OPTIONAL", "AVOID", "TWIST",
+                 "AFTERMATH", "TONE", "LENGTH", "STORY")
+
+
+class LibraryError(Exception):
+    pass
+
+
+def slugify(text):
+    slug = re.sub(r"[^a-z0-9]+", "-", str(text).lower()).strip("-")
+    return slug[:48].rstrip("-") or "item"
+
+
+def atomic_json(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump(data, handle, indent=2, ensure_ascii=False)
+        handle.write("\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, path)
+
+
+def uniquified(directory, stem, suffix):
+    directory.mkdir(parents=True, exist_ok=True)
+    target = directory / (stem + suffix)
+    number = 2
+    while target.exists():
+        target = directory / ("%s-%d%s" % (stem, number, suffix))
+        number += 1
+    return target
+
+
+class Roots:
+    def __init__(self, args=None):
+        args = args or argparse.Namespace()
+
+        def pick(flag, env, default):
+            value = getattr(args, flag, None) or os.environ.get(env) \
+                or default
+            return Path(value).expanduser()
+
+        self.prompts = pick("prompts_dir", "AI_PROMPT_DIR", "~/ai/prompts")
+        self.bedtime = pick("bedtime_dir", "AI_BEDTIME_DIR", "~/ai/bedtime")
+        self.characters = pick("characters_dir", "AI_CHARACTERS_DIR",
+                               "~/ai/characters")
+        self.tags = pick("tags_dir", "AI_TAGS_DIR", "~/ai/tags")
+        self.presets = pick("presets_dir", "AI_PRESETS_DIR", "~/ai/presets")
+        self.prefs_file = pick("prefs_file", "AI_PREFS_FILE",
+                               "~/ai/bedtime/preferences.json")
+        self.state_file = pick("state_file", "AI_LIBRARY_STATE",
+                               "~/ai/library-state.json")
+        self.trash = pick("trash_dir", "AI_TRASH_DIR", "~/ai/.trash")
+
+    def bundle_roots(self):
+        return {"prompts": self.prompts, "bedtime": self.bedtime,
+                "characters": self.characters, "tags": self.tags,
+                "presets": self.presets}
+
+
+class Item:
+    """One library entry. `path` is the file (or story folder);
+    `data` is parsed JSON when available; `corrupt` explains a
+    parse failure instead of hiding the file."""
+
+    def __init__(self, kind, name, path, data=None, corrupt=None,
+                 mtime=0.0, shelf=None):
+        self.kind = kind
+        self.name = name
+        self.path = Path(path)
+        self.data = data if isinstance(data, dict) else {}
+        self.corrupt = corrupt
+        self.mtime = mtime
+        self.shelf = shelf
+        self.favorite = False
+        self.uses = 0
+        self.last_used = None
+
+    @property
+    def key(self):
+        return "%s:%s" % (self.kind, self.path)
+
+    def haystack(self):
+        parts = [self.name, self.kind, self.shelf or ""]
+        for value in _flatten_strings(self.data):
+            parts.append(value)
+        return " ".join(parts).lower()
+
+    def label(self):
+        star = "* " if self.favorite else "  "
+        shelf = " [%s]" % self.shelf if self.shelf else ""
+        bad = " (corrupt)" if self.corrupt else ""
+        return "%s%-9s %s%s%s" % (star, self.kind, self.name, shelf, bad)
+
+
+def _flatten_strings(obj, depth=0):
+    if depth > 4:
+        return
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, dict):
+        for value in obj.values():
+            yield from _flatten_strings(value, depth + 1)
+    elif isinstance(obj, (list, tuple)):
+        for value in obj:
+            yield from _flatten_strings(value, depth + 1)
+
+
+def _read_json(path):
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception as exc:
+        return None, str(exc)
+    if not isinstance(data, dict):
+        return None, "top level is not a JSON object"
+    return data, None
+
+
+def _mtime(path):
+    try:
+        return Path(path).stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+# ------------------------------------------------------------ scanning --
+
+def scan_prompts(roots):
+    items = []
+    if not roots.prompts.is_dir():
+        return items
+    for path in sorted(roots.prompts.glob("*.json")):
+        data, corrupt = _read_json(path)
+        result = (data or {}).get("result") or {}
+        name = str(result.get("title") or path.stem)
+        items.append(Item("prompt", name, path, data, corrupt,
+                          _mtime(path)))
+    return items
+
+
+def scan_stories(roots):
+    items = []
+    if not roots.bedtime.is_dir():
+        return items
+    for folder in sorted(roots.bedtime.iterdir()):
+        if not folder.is_dir() or folder.name in (".trash", "exports"):
+            continue
+        state_path = folder / "state.json"
+        if not state_path.is_file() and \
+                not (folder / "story.txt").is_file():
+            continue
+        data, corrupt = (None, None)
+        if state_path.is_file():
+            data, corrupt = _read_json(state_path)
+        shelf = "library" if (data or {}).get("shelf") == "library" \
+            else "draft"
+        name = str((data or {}).get("title") or folder.name)
+        items.append(Item("story", name, folder, data, corrupt,
+                          _mtime(state_path if state_path.is_file()
+                                 else folder), shelf=shelf))
+    return items
+
+
+def scan_characters(roots):
+    items = []
+    if not roots.characters.is_dir():
+        return items
+    for path in sorted(roots.characters.glob("*.json")):
+        data, corrupt = _read_json(path)
+        name = str((data or {}).get("name") or path.stem)
+        items.append(Item("character", name, path, data, corrupt,
+                          _mtime(path)))
+    return items
+
+
+def scan_tags(roots):
+    """Tags: one JSON per tag in ~/ai/tags/, or a tags.json mapping
+    {name: definition-or-object} (read at runtime only)."""
+    items = []
+    if not roots.tags.is_dir():
+        return items
+    for path in sorted(roots.tags.glob("*.json")):
+        data, corrupt = _read_json(path)
+        if path.name == "tags.json" and data is not None:
+            for name, value in sorted(data.items()):
+                entry = value if isinstance(value, dict) else \
+                    {"definition": str(value)}
+                entry.setdefault("name", name)
+                items.append(Item("tag", str(name), path, entry,
+                                  mtime=_mtime(path)))
+            continue
+        name = str((data or {}).get("name") or path.stem)
+        items.append(Item("tag", name, path, data, corrupt,
+                          _mtime(path)))
+    return items
+
+
+def scan_presets(roots):
+    items = []
+    if not roots.presets.is_dir():
+        return items
+    for path in sorted(roots.presets.glob("*.json")):
+        data, corrupt = _read_json(path)
+        name = str((data or {}).get("name") or path.stem)
+        items.append(Item("preset", name, path, data, corrupt,
+                          _mtime(path)))
+    return items
+
+
+def scan_blends(roots):
+    items = []
+    if not roots.prefs_file.is_file():
+        return items
+    data, corrupt = _read_json(roots.prefs_file)
+    if corrupt:
+        return [Item("blend", "(preferences)", roots.prefs_file, None,
+                     corrupt, _mtime(roots.prefs_file))]
+    blends = data.get("voice_blends")
+    if isinstance(blends, dict):
+        for name, blend in sorted(blends.items()):
+            items.append(Item("blend", str(name), roots.prefs_file,
+                              {"name": str(name), "blend": str(blend)},
+                              mtime=_mtime(roots.prefs_file)))
+    return items
+
+
+SCANNERS = {"prompt": scan_prompts, "story": scan_stories,
+            "character": scan_characters, "tag": scan_tags,
+            "preset": scan_presets, "blend": scan_blends}
+
+
+# ------------------------------------------------------- manager state --
+
+class ManagerState:
+    """Favorites + usage, in the manager's own file."""
+
+    def __init__(self, roots):
+        self.roots = roots
+        self.data = {"favorites": [], "usage": {}}
+        if roots.state_file.is_file():
+            data, corrupt = _read_json(roots.state_file)
+            if data and not corrupt:
+                self.data.update(data)
+
+    def save(self):
+        atomic_json(self.roots.state_file, self.data)
+
+    def decorate(self, items):
+        favorites = set(self.data.get("favorites") or [])
+        usage = self.data.get("usage") or {}
+        for item in items:
+            item.favorite = item.key in favorites
+            entry = usage.get(item.key) or {}
+            item.uses = int(entry.get("count") or 0)
+            item.last_used = entry.get("last")
+        return items
+
+    def toggle_favorite(self, item):
+        favorites = list(self.data.get("favorites") or [])
+        if item.key in favorites:
+            favorites.remove(item.key)
+            item.favorite = False
+        else:
+            favorites.append(item.key)
+            item.favorite = True
+        self.data["favorites"] = favorites
+        self.save()
+        return item.favorite
+
+    def record_use(self, item):
+        usage = self.data.setdefault("usage", {})
+        entry = usage.setdefault(item.key, {"count": 0, "last": None})
+        entry["count"] = int(entry.get("count") or 0) + 1
+        entry["last"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        item.uses = entry["count"]
+        item.last_used = entry["last"]
+        self.save()
+
+
+def collect(roots, state=None, kind=None, query="", sort="recent"):
+    kinds = [kind] if kind else list(TYPES)
+    items = []
+    for k in kinds:
+        items.extend(SCANNERS[k](roots))
+    if state is not None:
+        state.decorate(items)
+    if query:
+        needle = query.lower()
+        items = [i for i in items if needle in i.haystack()]
+    if sort == "name":
+        items.sort(key=lambda i: (not i.favorite, i.name.lower()))
+    elif sort == "most-used":
+        items.sort(key=lambda i: (not i.favorite, -i.uses, -i.mtime))
+    else:  # recent
+        items.sort(key=lambda i: (not i.favorite, -i.mtime))
+    return items
+
+
+def find_item(items, ref):
+    """Resolve a reference: 1-based index, exact name, or unique
+    substring (case-insensitive)."""
+    ref = str(ref).strip()
+    if ref.isdigit():
+        index = int(ref) - 1
+        if 0 <= index < len(items):
+            return items[index]
+        raise LibraryError("no item #%s (have %d)" % (ref, len(items)))
+    exact = [i for i in items if i.name.lower() == ref.lower()]
+    if len(exact) == 1:
+        return exact[0]
+    partial = [i for i in items if ref.lower() in i.name.lower()]
+    if len(partial) == 1:
+        return partial[0]
+    if not partial:
+        raise LibraryError("nothing matches %r" % ref)
+    raise LibraryError("%r is ambiguous: %s" % (
+        ref, ", ".join(i.name for i in partial[:6])))
+
+
+# ------------------------------------------------------------ preview --
+
+def _clip(text, limit=300):
+    text = str(text or "").strip()
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+def preview(item, all_items=None):
+    lines = [item.label().strip(),
+             "path: %s" % item.path,
+             "uses: %d%s" % (item.uses,
+                             "  last: %s" % item.last_used
+                             if item.last_used else "")]
+    if item.corrupt:
+        lines.append("CORRUPT: %s" % item.corrupt)
+        lines.append("repair: fix the JSON by hand or restore from "
+                     "a bundle; the file is left untouched")
+        return "\n".join(lines)
+    data = item.data
+    if item.kind == "prompt":
+        result = data.get("result") or {}
+        for key in ("title", "seed", "tags", "notes", "custom_prompt"):
+            if result.get(key):
+                lines.append("%s: %s" % (key, _clip(result[key])))
+        if result.get("prompt"):
+            lines.append("prompt: %s" % _clip(result["prompt"], 500))
+    elif item.kind == "story":
+        for key in ("title", "seed", "tags", "voice", "shelf"):
+            if data.get(key):
+                lines.append("%s: %s" % (key, _clip(data[key])))
+        text_path = item.path / "story.txt"
+        if text_path.is_file():
+            lines.append("story.txt: %d chars" %
+                         len(text_path.read_text(
+                             encoding="utf-8", errors="replace")))
+    elif item.kind == "character":
+        for key in ("name", "voice", "heat", "tags", "dials",
+                    "relationship", "notes"):
+            if data.get(key):
+                lines.append("%s: %s" % (key, _clip(data[key])))
+    elif item.kind == "tag":
+        for key in ("definition", "category", "aliases", "weight"):
+            if data.get(key):
+                lines.append("%s: %s" % (key, _clip(data[key])))
+    elif item.kind == "preset":
+        for key in ("tags", "dials", "heat", "voice", "axes"):
+            if data.get(key):
+                lines.append("%s: %s" % (key, _clip(data[key])))
+    elif item.kind == "blend":
+        lines.append("blend: %s" % data.get("blend", ""))
+    if all_items is not None:
+        lines.extend(cross_links(item, all_items))
+    return "\n".join(lines)
+
+
+def _referenced_names(item):
+    """Character/tag names an item references, best-effort from
+    structured fields (cast/characters/tags lists or comma text)."""
+    chars, tags = set(), set()
+    data = item.data
+    result = data.get("result") or {}
+    for source in (data, result, data.get("inputs") or {}):
+        if not isinstance(source, dict):
+            continue
+        for key in ("characters", "cast"):
+            value = source.get(key)
+            if isinstance(value, (list, tuple)):
+                chars.update(str(v).strip() for v in value if str(v).strip())
+            elif isinstance(value, str) and value.strip():
+                chars.update(p.strip() for p in
+                             re.split(r"[,;\n]", value) if p.strip())
+        value = source.get("tags")
+        if isinstance(value, (list, tuple)):
+            tags.update(str(v).strip() for v in value if str(v).strip())
+        elif isinstance(value, str) and value.strip():
+            tags.update(p.strip() for p in value.split(",") if p.strip())
+    return chars, tags
+
+
+def cross_links(item, all_items):
+    lines = []
+    char_names = {i.name.lower() for i in all_items
+                  if i.kind == "character"}
+    tag_names = {i.name.lower() for i in all_items if i.kind == "tag"}
+    if item.kind in ("prompt", "preset", "story"):
+        chars, tags = _referenced_names(item)
+        for name in sorted(chars):
+            mark = "" if name.lower() in char_names else \
+                "  [BROKEN: no such character]"
+            if mark or char_names:
+                lines.append("character: %s%s" % (name, mark))
+        for name in sorted(tags):
+            if tag_names and name.lower() not in tag_names:
+                lines.append("tag: %s  [not in tag library]" % name)
+    if item.kind == "character":
+        needle = item.name.lower()
+        for other in all_items:
+            if other.kind == "story" and \
+                    needle in other.haystack():
+                lines.append("appears in story: %s" % other.name)
+            if other.kind == "prompt":
+                chars, _ = _referenced_names(other)
+                if any(c.lower() == needle for c in chars):
+                    lines.append("referenced by prompt: %s" % other.name)
+    return lines
+
+
+# ---------------------------------------------------------------- use --
+
+def use_command(item):
+    """The exact command Use would run. Explicit only."""
+    if item.kind == "prompt":
+        return ["ai-prompt", "--saved", str(item.path)]
+    if item.kind == "story":
+        return ["ai-bedtime", "--resume", str(item.path)]
+    if item.kind == "character":
+        return ["ai-bedtime", "--cast", item.name]
+    if item.kind == "preset":
+        return ["ai-bedtime", "--preset", str(item.path)]
+    if item.kind == "tag":
+        return ["ai-bedtime", "--tags", item.name]
+    if item.kind == "blend":
+        return ["ai-bedtime", "--voice", str(item.data.get("blend", ""))]
+    raise LibraryError("no use command for %s" % item.kind)
+
+
+# ------------------------------------------------------------- mutate --
+
+def duplicate(item, roots, new_name=None):
+    if item.kind == "blend":
+        raise LibraryError("blends duplicate in ai-bedtime's mixer")
+    if item.kind == "story":
+        target = uniquified(roots.bedtime,
+                            slugify(new_name or item.name + " copy"), "")
+        shutil.copytree(item.path, target)
+        return target
+    if item.kind == "tag" and item.path.name == "tags.json":
+        data, corrupt = _read_json(item.path)
+        if corrupt:
+            raise LibraryError("tags.json is corrupt: %s" % corrupt)
+        name = new_name or item.name + " copy"
+        if name in data:
+            raise LibraryError("tag %r already exists" % name)
+        data[name] = dict(item.data)
+        atomic_json(item.path, data)
+        return item.path
+    target = uniquified(item.path.parent,
+                        slugify(new_name or item.name + " copy"),
+                        item.path.suffix)
+    shutil.copy2(item.path, target)
+    if new_name and target.suffix == ".json":
+        data, corrupt = _read_json(target)
+        if data and not corrupt and "name" in data:
+            data["name"] = new_name
+            atomic_json(target, data)
+    return target
+
+
+def rename(item, roots, new_name):
+    new_name = str(new_name).strip()
+    if not new_name:
+        raise LibraryError("new name is empty")
+    if item.kind == "blend":
+        data, corrupt = _read_json(roots.prefs_file)
+        if corrupt:
+            raise LibraryError("preferences corrupt: %s" % corrupt)
+        blends = data.get("voice_blends") or {}
+        if item.name not in blends:
+            raise LibraryError("blend %r not found" % item.name)
+        if new_name in blends:
+            raise LibraryError("blend %r already exists" % new_name)
+        blends[new_name] = blends.pop(item.name)
+        data["voice_blends"] = blends
+        atomic_json(roots.prefs_file, data)
+        return roots.prefs_file
+    if item.kind == "tag" and item.path.name == "tags.json":
+        data, corrupt = _read_json(item.path)
+        if corrupt:
+            raise LibraryError("tags.json is corrupt: %s" % corrupt)
+        if new_name in data:
+            raise LibraryError("tag %r already exists" % new_name)
+        data[new_name] = data.pop(item.name)
+        atomic_json(item.path, data)
+        return item.path
+    if item.kind == "story":
+        state_path = item.path / "state.json"
+        data, corrupt = _read_json(state_path)
+        if data and not corrupt:
+            data["title"] = new_name
+            atomic_json(state_path, data)
+        return item.path
+    target = item.path.parent / (slugify(new_name) + item.path.suffix)
+    if target.exists() and target != item.path:
+        raise LibraryError("%s already exists" % target)
+    if target != item.path:
+        item.path.rename(target)
+    if target.suffix == ".json":
+        data, corrupt = _read_json(target)
+        if data and not corrupt and "name" in data:
+            data["name"] = new_name
+            atomic_json(target, data)
+    return target
+
+
+def delete_to_trash(item, roots, confirm=None):
+    """Recoverable delete. Library-shelf stories need typed confirm
+    equal to the item name."""
+    if item.kind == "story" and item.shelf == "library" and \
+            confirm != item.name:
+        raise LibraryError(
+            "library item: type its exact name to confirm (%r)"
+            % item.name)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    if item.kind == "blend":
+        data, corrupt = _read_json(roots.prefs_file)
+        if corrupt:
+            raise LibraryError("preferences corrupt: %s" % corrupt)
+        blends = data.get("voice_blends") or {}
+        if item.name not in blends:
+            raise LibraryError("blend %r not found" % item.name)
+        roots.trash.mkdir(parents=True, exist_ok=True)
+        backup = uniquified(roots.trash, "blend-" + slugify(item.name),
+                            ".json")
+        atomic_json(backup, {"name": item.name,
+                             "blend": blends.pop(item.name)})
+        data["voice_blends"] = blends
+        atomic_json(roots.prefs_file, data)
+        return backup
+    if item.kind == "tag" and item.path.name == "tags.json":
+        data, corrupt = _read_json(item.path)
+        if corrupt:
+            raise LibraryError("tags.json is corrupt: %s" % corrupt)
+        roots.trash.mkdir(parents=True, exist_ok=True)
+        backup = uniquified(roots.trash, "tag-" + slugify(item.name),
+                            ".json")
+        atomic_json(backup, {item.name: data.pop(item.name)})
+        atomic_json(item.path, data)
+        return backup
+    roots.trash.mkdir(parents=True, exist_ok=True)
+    target = roots.trash / ("%s-%s-%s" % (stamp, item.kind,
+                                          item.path.name))
+    number = 2
+    while target.exists():
+        target = roots.trash / ("%s-%s-%d-%s" % (stamp, item.kind,
+                                                 number,
+                                                 item.path.name))
+        number += 1
+    shutil.move(str(item.path), str(target))
+    return target
+
+
+# ------------------------------------------------------------- export --
+
+def export_text(item):
+    if item.kind == "prompt":
+        result = item.data.get("result") or {}
+        lines = [result.get("title") or item.name, ""]
+        for key in ("prompt", "seed", "notes", "tags", "custom_prompt"):
+            if result.get(key):
+                lines += [key.upper(), str(result[key]), ""]
+        return "\n".join(lines).strip() + "\n"
+    if item.kind == "story":
+        text_path = item.path / "story.txt"
+        if text_path.is_file():
+            return text_path.read_text(encoding="utf-8",
+                                       errors="replace")
+        return json.dumps(item.data, indent=2, ensure_ascii=False) + "\n"
+    return json.dumps(item.data, indent=2, ensure_ascii=False) + "\n"
+
+
+def export_format_spec(item):
+    """FORMAT SPEC v2 rendering: fixed order, dash for empty."""
+    data = item.data
+    result = data.get("result") or {}
+    values = {
+        "TITLE": result.get("title") or data.get("title")
+        or item.name,
+        "CAST": result.get("notes") or data.get("cast") or "",
+        "SETTING": data.get("setting") or "",
+        "PURPOSE": result.get("seed") or data.get("purpose") or "",
+        "TAGS": result.get("tags") or _join(data.get("tags")),
+        "FOCUS": data.get("focus") or "",
+        "VOICE": data.get("voice") or "",
+        "BEATS": _join(data.get("beats")),
+        "OPTIONAL": _join(data.get("optional")),
+        "AVOID": _join(data.get("avoid")),
+        "TWIST": data.get("twist") or "",
+        "AFTERMATH": data.get("aftermath") or "",
+        "TONE": data.get("tone") or "",
+        "LENGTH": data.get("length") or "",
+        "STORY": result.get("prompt") or data.get("story") or "",
+    }
+    lines = []
+    for field in FORMAT_FIELDS:
+        lines.append("##%s##" % field)
+        lines.append(str(values.get(field) or "-"))
+    lines.append("##END##")
+    return "\n".join(lines) + "\n"
+
+
+def _join(value):
+    if isinstance(value, (list, tuple)):
+        return ", ".join(str(v) for v in value)
+    return str(value or "")
+
+
+def export_item(item, fmt, out=None):
+    if fmt == "json":
+        text = json.dumps(item.data, indent=2, ensure_ascii=False) + "\n"
+        suffix = ".json"
+    elif fmt == "spec":
+        text = export_format_spec(item)
+        suffix = ".txt"
+    else:
+        text = export_text(item)
+        suffix = ".txt"
+    if out:
+        target = Path(out).expanduser()
+        if target.is_dir():
+            target = uniquified(target, slugify(item.name), suffix)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+        return target
+    sys.stdout.write(text)
+    return None
+
+
+# ------------------------------------------------------- bundle in/out --
+
+def export_bundle(roots, out):
+    out = Path(out).expanduser()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    added = []
+    with tarfile.open(out, "w:gz") as tar:
+        for name, root in sorted(roots.bundle_roots().items()):
+            if root.is_dir():
+                tar.add(root, arcname=name)
+                added.append(name)
+        if roots.prefs_file.is_file():
+            tar.add(roots.prefs_file, arcname="preferences.json")
+            added.append("preferences.json")
+    return out, added
+
+
+def import_bundle(roots, bundle, ask=input):
+    """Extract with keep/rename/replace per conflict. Never silent
+    overwrite; path traversal entries are refused."""
+    bundle = Path(bundle).expanduser()
+    if not bundle.is_file():
+        raise LibraryError("no bundle at %s" % bundle)
+    targets = dict(roots.bundle_roots())
+    report = {"added": [], "kept": [], "renamed": [], "replaced": [],
+              "refused": []}
+    with tarfile.open(bundle, "r:*") as tar:
+        for member in tar.getmembers():
+            parts = Path(member.name).parts
+            if not parts or parts[0] not in list(targets) + \
+                    ["preferences.json"] or ".." in parts:
+                report["refused"].append(member.name)
+                continue
+            if member.isdir():
+                continue
+            if parts[0] == "preferences.json":
+                dest = roots.prefs_file
+            else:
+                dest = targets[parts[0]].joinpath(*parts[1:])
+            source = tar.extractfile(member)
+            if source is None:
+                continue
+            payload = source.read()
+            if dest.exists():
+                choice = ""
+                while choice not in ("k", "r", "x"):
+                    choice = ask(
+                        "%s exists. [k]eep existing, [r]ename incoming, "
+                        "re[x]place? " % dest).strip().lower()[:1]
+                if choice == "k":
+                    report["kept"].append(str(dest))
+                    continue
+                if choice == "r":
+                    dest = uniquified(dest.parent, dest.stem,
+                                      dest.suffix)
+                    report["renamed"].append(str(dest))
+                else:
+                    report["replaced"].append(str(dest))
+            else:
+                report["added"].append(str(dest))
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(payload)
+    return report
+
+
+# ------------------------------------------------------------- hygiene --
+
+def hygiene(items, now=None, stale_days=30):
+    now = now or time.time()
+    lines = []
+    corrupt = [i for i in items if i.corrupt]
+    if corrupt:
+        lines.append("Corrupt files (%d):" % len(corrupt))
+        for item in corrupt:
+            lines.append("  %s -- %s (fix JSON by hand or restore "
+                         "from bundle)" % (item.path, item.corrupt))
+    by_name = {}
+    for item in items:
+        by_name.setdefault((item.kind, item.name.lower()), []).append(item)
+    dupes = {k: v for k, v in by_name.items() if len(v) > 1}
+    if dupes:
+        lines.append("Duplicates (%d groups):" % len(dupes))
+        for (kind, name), group in sorted(dupes.items()):
+            lines.append("  %s %r x%d: %s" % (
+                kind, name, len(group),
+                ", ".join(str(i.path) for i in group)))
+    near = []
+    names = [(i.kind, i.name) for i in items]
+    for idx, (kind, name) in enumerate(names):
+        for kind2, name2 in names[idx + 1:]:
+            if kind == kind2 and name.lower() != name2.lower() and \
+                    difflib.SequenceMatcher(
+                        None, name.lower(), name2.lower()).ratio() > 0.85:
+                near.append((kind, name, name2))
+    if near:
+        lines.append("Near-duplicates (%d):" % len(near))
+        for kind, a, b in near[:20]:
+            lines.append("  %s %r ~ %r" % (kind, a, b))
+    used_tags = set()
+    for item in items:
+        if item.kind in ("prompt", "preset", "story", "character"):
+            _, tags = _referenced_names(item)
+            used_tags.update(t.lower() for t in tags)
+    orphans = [i for i in items if i.kind == "tag"
+               and i.name.lower() not in used_tags]
+    if orphans and used_tags:
+        lines.append("Orphan tags (never referenced, %d): %s" % (
+            len(orphans), ", ".join(i.name for i in orphans[:20])))
+    stale = [i for i in items if i.kind == "story"
+             and i.shelf == "draft"
+             and now - i.mtime > stale_days * 86400]
+    if stale:
+        lines.append("Stale drafts (>%dd, %d; nothing auto-deleted):"
+                     % (stale_days, len(stale)))
+        for item in stale:
+            lines.append("  %s -- %dd old" % (
+                item.name, int((now - item.mtime) // 86400)))
+    broken = []
+    char_names = {i.name.lower() for i in items
+                  if i.kind == "character"}
+    for item in items:
+        if item.kind in ("prompt", "preset"):
+            chars, _ = _referenced_names(item)
+            for name in chars:
+                if char_names and name.lower() not in char_names:
+                    broken.append("%s references missing character %r"
+                                  % (item.name, name))
+    if broken:
+        lines.append("Broken references (%d):" % len(broken))
+        lines.extend("  " + b for b in broken[:20])
+    return lines or ["Library looks clean."]
+
+
+# ----------------------------------------------------------------- CLI --
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="ai-library",
+        description="MiTSUMi library manager: prompts, stories, "
+                    "characters, tags, presets, blends.")
+    parser.add_argument("--prompts-dir")
+    parser.add_argument("--bedtime-dir")
+    parser.add_argument("--characters-dir")
+    parser.add_argument("--tags-dir")
+    parser.add_argument("--presets-dir")
+    parser.add_argument("--prefs-file")
+    parser.add_argument("--state-file")
+    parser.add_argument("--trash-dir")
+    parser.add_argument("--type", dest="kind",
+                        choices=list(TYPE_ALIASES) + list(TYPES),
+                        default="all")
+    parser.add_argument("--sort", choices=("recent", "name",
+                                           "most-used"),
+                        default="recent")
+    sub = parser.add_subparsers(dest="command")
+    p = sub.add_parser("list", help="browse (default)")
+    p.add_argument("query", nargs="?", default="")
+    p = sub.add_parser("show", help="preview one item")
+    p.add_argument("ref")
+    p = sub.add_parser("use", help="print the use command "
+                                   "(--run launches it)")
+    p.add_argument("ref")
+    p.add_argument("--run", action="store_true")
+    p = sub.add_parser("edit", help="open in $EDITOR")
+    p.add_argument("ref")
+    p = sub.add_parser("duplicate")
+    p.add_argument("ref")
+    p.add_argument("new_name", nargs="?")
+    p = sub.add_parser("rename")
+    p.add_argument("ref")
+    p.add_argument("new_name")
+    p = sub.add_parser("favorite", help="toggle favorite")
+    p.add_argument("ref")
+    p = sub.add_parser("delete", help="move to trash (recoverable)")
+    p.add_argument("ref")
+    p.add_argument("--confirm", help="exact name, for library items")
+    p = sub.add_parser("export")
+    p.add_argument("ref")
+    p.add_argument("--format", choices=("text", "json", "spec"),
+                   default="text")
+    p.add_argument("--out")
+    p = sub.add_parser("bundle", help="export whole library tarball")
+    p.add_argument("out")
+    p = sub.add_parser("import", help="import bundle, conflict prompts")
+    p.add_argument("bundle")
+    sub.add_parser("hygiene", help="duplicates/orphans/stale/corrupt")
+    sub.add_parser("pick", help="interactive picker")
+    return parser
+
+
+def _resolve_kind(value):
+    return TYPE_ALIASES.get(value, value)
+
+
+def interactive_pick(roots, state, ask=input, say=print):
+    """Search-as-you-type picker: type to filter, number to preview,
+    u<number> use, f<number> favorite, q quit."""
+    query = ""
+    while True:
+        items = collect(roots, state, query=query)
+        say("\n== ai-library%s ==" % ((" / " + query) if query else ""))
+        if not items:
+            say("  (nothing matches)")
+        for idx, item in enumerate(items[:30], 1):
+            say("[%d] %s" % (idx, item.label()))
+        say("type=filter  number=preview  u<n>=use  f<n>=favorite  "
+            "Enter=all  q=quit")
+        line = ask("> ").strip()
+        if line.lower() in ("q", "quit"):
+            return None
+        if not line:
+            query = ""
+            continue
+        match = re.fullmatch(r"([uf])(\d+)", line.lower())
+        if match:
+            try:
+                item = find_item(items, match.group(2))
+            except LibraryError as exc:
+                say(str(exc))
+                continue
+            if match.group(1) == "f":
+                say("favorite %s: %s" % (
+                    item.name, state.toggle_favorite(item)))
+            else:
+                state.record_use(item)
+                say(" ".join(use_command(item)))
+                return item
+            continue
+        if line.isdigit():
+            try:
+                item = find_item(items, line)
+            except LibraryError as exc:
+                say(str(exc))
+                continue
+            say(preview(item, collect(roots, state)))
+            continue
+        query = line
+
+
+def main(argv=None, ask=input, say=print):
+    args = build_parser().parse_args(argv)
+    roots = Roots(args)
+    state = ManagerState(roots)
+    kind = _resolve_kind(args.kind)
+    command = args.command or "list"
+    try:
+        if command == "list":
+            items = collect(roots, state, kind=kind,
+                            query=getattr(args, "query", ""),
+                            sort=args.sort)
+            if not items:
+                say("Library is empty here (roots may not exist yet).")
+            for idx, item in enumerate(items, 1):
+                say("[%d] %s" % (idx, item.label()))
+            return 0
+        if command == "hygiene":
+            for line in hygiene(collect(roots, state)):
+                say(line)
+            return 0
+        if command == "bundle":
+            out, added = export_bundle(roots, args.out)
+            say("bundle: %s (%s)" % (out, ", ".join(added) or "empty"))
+            return 0
+        if command == "import":
+            report = import_bundle(roots, args.bundle, ask=ask)
+            for key, values in report.items():
+                if values:
+                    say("%s: %d" % (key, len(values)))
+                    for value in values:
+                        say("  %s" % value)
+            return 0
+        if command == "pick":
+            interactive_pick(roots, state, ask=ask, say=say)
+            return 0
+        items = collect(roots, state, kind=kind, sort=args.sort)
+        item = find_item(items, args.ref)
+        if command == "show":
+            say(preview(item, collect(roots, state)))
+        elif command == "use":
+            command_line = use_command(item)
+            state.record_use(item)
+            say(" ".join(command_line))
+            if args.run:
+                return subprocess.call(command_line)
+        elif command == "edit":
+            editor = os.environ.get("EDITOR", "nano")
+            target = item.path / "state.json" \
+                if item.kind == "story" else item.path
+            return subprocess.call([editor, str(target)])
+        elif command == "duplicate":
+            say("duplicated: %s" % duplicate(item, roots, args.new_name))
+        elif command == "rename":
+            say("renamed: %s" % rename(item, roots, args.new_name))
+        elif command == "favorite":
+            say("favorite %s: %s" % (item.name,
+                                     state.toggle_favorite(item)))
+        elif command == "delete":
+            say("trashed: %s" % delete_to_trash(
+                item, roots, confirm=args.confirm))
+        elif command == "export":
+            target = export_item(item, args.format, args.out)
+            if target:
+                say("exported: %s" % target)
+        return 0
+    except LibraryError as exc:
+        say("ai-library: %s" % exc)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -143,8 +143,8 @@ class ActionTests(LibraryFixture):
     def test_use_commands_explicit(self):
         items = self.items()
         self.assertEqual(
-            lib.use_command(lib.find_item(items, "Lantern Test"))[0],
-            "ai-prompt")
+            lib.use_command(lib.find_item(items, "Lantern Test"))[:2],
+            ["ai-bedtime", "--new"])
         self.assertIn("--resume", lib.use_command(
             lib.find_item(items, "Lantern Story")))
         self.assertIn("af_bella(70)+af_sky(30)", lib.use_command(
@@ -319,6 +319,49 @@ class CliSmokeTests(LibraryFixture):
             ask=lambda prompt="": next(answers), say=said.append)
         self.assertIsNotNone(item)
         self.assertTrue(any("ai-" in line for line in said))
+
+    def test_build_off_actions(self):
+        items = lib.collect(self.roots, self.state)
+        by = {i.kind: i for i in items}
+        story = by["story"]
+        self.assertIn("--resume", lib.build_command(story, "resume"))
+        self.assertIn("--fork", lib.build_command(story, "fork"))
+        adv = lib.build_command(story, "adventure")
+        self.assertEqual(adv[-2:], ["--mode", "adventure"])
+        self.assertEqual(lib.build_command(story, "novelize")[0],
+                         "novelize")
+        for mode in ("bedtime", "adventure", "drift"):
+            cmd = lib.build_command(by["prompt"], "start", mode)
+            self.assertEqual(cmd[:4], ["ai-bedtime", "--new",
+                                       "--mode", mode])
+            self.assertIn("--seed", cmd)
+        char = lib.build_command(by["character"], "build", "adventure")
+        self.assertIn("--cast", char)
+        tag = lib.build_command(by["tag"], "build")
+        self.assertIn("--tags", tag)
+        preset = lib.build_command(by["preset"], "build")
+        self.assertIn("--seed", preset)
+        with self.assertRaises(lib.LibraryError):
+            lib.build_command(by["prompt"], "fork")
+
+    def test_cli_use_dry_run_and_picker_g(self):
+        code, out = self.run_cli(
+            ["use", "Lantern Story", "--action", "fork", "--dry-run"])
+        self.assertEqual(code, 0)
+        self.assertIn("--fork", out)
+        code, out = self.run_cli(
+            ["use", "Lantern Story", "--action", "novelize",
+             "--dry-run"])
+        self.assertIn("novelize", out)
+        # g<n> build-off submenu, then a = adventure
+        answers = iter(["story", "g1", "a"])
+        said = []
+        item = lib.interactive_pick(
+            self.roots, self.state,
+            ask=lambda prompt="": next(answers), say=said.append)
+        self.assertIsNotNone(item)
+        self.assertTrue(any("--mode adventure" in line
+                            for line in said))
 
     def test_help_exits_clean(self):
         with redirect_stdout(io.StringIO()):

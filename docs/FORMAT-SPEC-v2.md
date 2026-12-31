@@ -19,6 +19,7 @@ A field with nothing to say gets a dash, not deletion.
 ##TONE##
 ##LENGTH##
 ##STORY##
+##OPTIONS##
 ##END##
 
 - TITLE: one line label, plain/descriptive, no subtitle/wordplay.
@@ -36,6 +37,13 @@ A field with nothing to say gets a dash, not deletion.
 - TONE: 4-6 sentences, register, line length, her tics, narrator's manner.
 - LENGTH: target and ceiling, two numbers.
 - STORY: close third, present tense, narrator parenthetical asides one per beat, her dialogue italic, his plain.
+- OPTIONS: (added 2026-12-31) one-shot listener-written choice set for the NEXT adventure decision, presented verbatim, consumed once, then normal choice generation resumes. One option per line, or pipe-separated on one line (mixing allowed); optional numbering/bullets; optional trailing [tag · tag] per option; max 8 options; dash = none. Also works as a quickfire field anywhere in a seed, as a live ##OPTIONS## paste, as `/options a | b [tags] | c` live (`/options clear` drops a queued set, bare `/options` shows it), or as `--options "a | b | c"`. Example:
+  ```
+  ##OPTIONS##
+  Ask her to stay for one more drink [bold · flirty]
+  Walk her to the door like a gentleman [gentle]
+  Tell her exactly what you were thinking [filthy]
+  ```
 - ##END##: double-hashed like every heading, own line, no punctuation. (Canonical per Jimi 2026-12-22; parsers still accept bare END.)
 
 Changed from v1: OPTIONAL added; pass-out, unconscious use, fixed damage ladder now optional not compulsory. STORY moved to end so scaffolding precedes it.

@@ -467,21 +467,121 @@ def cross_links(item, all_items):
 
 # ---------------------------------------------------------------- use --
 
-def use_command(item):
-    """The exact command Use would run. Explicit only."""
-    if item.kind == "prompt":
-        return ["ai-prompt", "--saved", str(item.path)]
+MODES = ("bedtime", "adventure", "drift")
+ACTIONS = ("build", "resume", "fork", "adventure", "novelize",
+           "bedtime", "drift", "start")
+
+
+def _prompt_seed(item):
+    result = item.data.get("result") or {}
+    for key in ("prompt", "seed", "custom_prompt"):
+        if result.get(key):
+            return str(result[key])
+    for key in ("prompt", "seed", "custom_prompt", "text"):
+        if item.data.get(key):
+            return str(item.data[key])
+    return item.name
+
+
+def _tags_of(item):
+    tags = item.data.get("tags") or (item.data.get("result") or {}).get("tags")
+    if isinstance(tags, (list, tuple)):
+        return ", ".join(str(t) for t in tags)
+    return str(tags or "")
+
+
+def build_command(item, action="build", mode=None, minutes=None):
+    """Build-off command for an item. Returns argv list, or
+    ("novelize", path) for the export action. Explicit only."""
+    action = (action or "build").lower()
+    if action not in ACTIONS:
+        raise LibraryError("unknown action %r (%s)"
+                           % (action, "/".join(ACTIONS)))
+    if mode and mode not in MODES:
+        raise LibraryError("unknown mode %r (%s)" % (mode, "/".join(MODES)))
+    if item.corrupt:
+        raise LibraryError("%s is corrupt: %s" % (item.name, item.corrupt))
+    tail = []
+    if minutes:
+        tail += ["--minutes", str(minutes)]
     if item.kind == "story":
-        return ["ai-bedtime", "--resume", str(item.path)]
-    if item.kind == "character":
-        return ["ai-bedtime", "--cast", item.name]
-    if item.kind == "preset":
-        return ["ai-bedtime", "--preset", str(item.path)]
-    if item.kind == "tag":
-        return ["ai-bedtime", "--tags", item.name]
-    if item.kind == "blend":
-        return ["ai-bedtime", "--voice", str(item.data.get("blend", ""))]
-    raise LibraryError("no use command for %s" % item.kind)
+        if action in ("build", "resume", "start"):
+            cmd = ["ai-bedtime", "--resume", str(item.path)]
+            if mode:
+                cmd += ["--mode", mode]
+            return cmd + tail
+        if action == "fork":
+            return ["ai-bedtime", "--fork", str(item.path)] + \
+                (["--mode", mode] if mode else []) + tail
+        if action in ("adventure", "bedtime", "drift"):
+            return ["ai-bedtime", "--resume", str(item.path),
+                    "--mode", action] + tail
+        if action == "novelize":
+            return ("novelize", item.path)
+    if action in ("resume", "fork", "novelize"):
+        raise LibraryError("%s only works on stories" % action)
+    start_mode = mode or (action if action in MODES else "bedtime")
+    cmd = ["ai-bedtime", "--new", "--mode", start_mode]
+    if item.kind == "prompt":
+        cmd += ["--seed", _prompt_seed(item)]
+        if _tags_of(item):
+            cmd += ["--tags", _tags_of(item)]
+    elif item.kind == "character":
+        voice = item.data.get("voice") or ""
+        cast = item.name + (":" + str(voice) if voice else "")
+        cmd += ["--cast", cast,
+                "--seed", "A story featuring %s." % item.name]
+        if _tags_of(item):
+            cmd += ["--tags", _tags_of(item)]
+    elif item.kind == "tag":
+        cmd += ["--tags", item.name,
+                "--seed", "A story built on the tag: %s." % item.name]
+    elif item.kind == "preset":
+        seed = item.data.get("seed") or item.data.get("prompt") or \
+            "A story from the %s preset." % item.name
+        cmd += ["--seed", str(seed)]
+        tags = _tags_of(item)
+        if tags:
+            cmd += ["--tags", tags]
+        heat = str(item.data.get("heat") or "").lower()
+        if heat in ("clean", "flirty", "spicy", "extra", "filthy"):
+            cmd += ["--heat", heat]
+        if item.data.get("voice"):
+            cmd += ["--voice", str(item.data["voice"])]
+    elif item.kind == "blend":
+        cmd += ["--voice", str(item.data.get("blend", "")),
+                "--seed", "rainy neon Vegas"]
+    else:
+        raise LibraryError("no build-off command for %s" % item.kind)
+    return cmd + tail
+
+
+def novelize_story(item):
+    """Export story prose to exports/<slug>-novel.md beside the
+    story, uniquified, never overwriting."""
+    text_file = item.path / "story.txt"
+    prose = text_file.read_text(encoding="utf-8", errors="replace") \
+        if text_file.exists() else ""
+    choices = ((item.data.get("adventure") or {}).get("choice_log")
+               or item.data.get("choice_log") or [])
+    lines = ["# %s" % item.name, "", prose.strip(), ""]
+    if choices:
+        lines += ["## Choices made", ""]
+        for i, entry in enumerate(choices, 1):
+            label = entry.get("text") or entry.get("label") or str(entry) \
+                if isinstance(entry, dict) else str(entry)
+            lines.append("%d. %s" % (i, label))
+        lines.append("")
+    out_dir = item.path / "exports"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    target = uniquified(out_dir, slugify(item.name) + "-novel", ".md")
+    target.write_text("\n".join(lines), encoding="utf-8")
+    return target
+
+
+def use_command(item, action="build", mode=None, minutes=None):
+    """Back-compat: default build-off command."""
+    return build_command(item, action, mode, minutes)
 
 
 # ------------------------------------------------------------- mutate --
@@ -847,7 +947,16 @@ def build_parser():
     p = sub.add_parser("use", help="print the use command "
                                    "(--run launches it)")
     p.add_argument("ref")
-    p.add_argument("--run", action="store_true")
+    p.add_argument("--run", action="store_true",
+                   help="launch it (default: print only)")
+    p.add_argument("--dry-run", action="store_true",
+                   help="print the exact command, launch nothing")
+    p.add_argument("--action", default="build", choices=list(ACTIONS),
+                   help="build-off action (story: resume/fork/"
+                        "adventure/novelize; others: start)")
+    p.add_argument("--mode", choices=list(MODES),
+                   help="bedtime/adventure/drift")
+    p.add_argument("--minutes", type=float)
     p = sub.add_parser("edit", help="open in $EDITOR")
     p.add_argument("ref")
     p = sub.add_parser("duplicate")
@@ -890,7 +999,9 @@ def interactive_pick(roots, state, ask=input, say=print):
             say("  (nothing matches)")
         for idx, item in enumerate(items[:30], 1):
             say("[%d] %s" % (idx, item.label()))
-        say("type=filter  number=preview  u<n>=use  f<n>=favorite  "
+        say("type=filter  number=preview  g<n>=build-off  "
+            "r<n>=resume  k<n>=fork  a<n>=adventure  n<n>=novelize  "
+            "b<n>=bedtime  d<n>=drift  u<n>=use  f<n>=favorite  "
             "Enter=all  q=quit")
         line = ask("> ").strip()
         if line.lower() in ("q", "quit"):
@@ -898,20 +1009,50 @@ def interactive_pick(roots, state, ask=input, say=print):
         if not line:
             query = ""
             continue
-        match = re.fullmatch(r"([uf])(\d+)", line.lower())
+        match = re.fullmatch(r"([guf rkandb])(\d+)", line.lower().replace(" ", ""))
         if match:
             try:
                 item = find_item(items, match.group(2))
             except LibraryError as exc:
                 say(str(exc))
                 continue
-            if match.group(1) == "f":
+            key = match.group(1)
+            if key == "f":
                 say("favorite %s: %s" % (
                     item.name, state.toggle_favorite(item)))
+                continue
+            action = {"u": "build", "r": "resume", "k": "fork",
+                      "a": "adventure", "n": "novelize",
+                      "b": "bedtime", "d": "drift"}.get(key)
+            if key == "g":
+                say("build off %s (%s):" % (item.name, item.kind))
+                options = ([("r", "resume"), ("k", "fork-and-resume"),
+                            ("a", "continue as adventure"),
+                            ("n", "novelize")]
+                           if item.kind == "story" else
+                           [("b", "start bedtime"),
+                            ("a", "start adventure"),
+                            ("d", "start drift")])
+                for letter, label in options:
+                    say("  %s  %s" % (letter, label))
+                pick = ask("action> ").strip().lower()
+                action = {"r": "resume", "k": "fork", "a": "adventure",
+                          "n": "novelize", "b": "bedtime",
+                          "d": "drift"}.get(pick)
+                if not action:
+                    say("cancelled")
+                    continue
+            try:
+                cmd = build_command(item, action)
+            except LibraryError as exc:
+                say(str(exc))
+                continue
+            state.record_use(item)
+            if isinstance(cmd, tuple):
+                say("novel exported to %s" % novelize_story(item))
             else:
-                state.record_use(item)
-                say(" ".join(use_command(item)))
-                return item
+                say(" ".join(cmd))
+            return item
             continue
         if line.isdigit():
             try:
@@ -964,11 +1105,19 @@ def main(argv=None, ask=input, say=print):
         if command == "show":
             say(preview(item, collect(roots, state)))
         elif command == "use":
-            command_line = use_command(item)
+            cmd = build_command(item, args.action, args.mode,
+                                args.minutes)
             state.record_use(item)
-            say(" ".join(command_line))
-            if args.run:
-                return subprocess.call(command_line)
+            if isinstance(cmd, tuple):
+                if args.dry_run:
+                    say("novelize %s -> %s/exports/%s-novel.md"
+                        % (item.name, item.path, slugify(item.name)))
+                else:
+                    say("novel exported to %s" % novelize_story(item))
+            else:
+                say(" ".join(cmd))
+                if args.run and not args.dry_run:
+                    return subprocess.call(cmd)
         elif command == "edit":
             editor = os.environ.get("EDITOR", "nano")
             target = item.path / "state.json" \

@@ -303,11 +303,13 @@ def ask(prompt, reader=None):
     sys.stdout.flush()
     try:
         line = reader.readline()
+        if line == "":
+            raise Quit()
+        reader.drain_lines()   # paste leftovers never answer next prompt
+    except KeyboardInterrupt:
+        raise Quit()
     except (OSError, ValueError):
         raise Quit()
-    if line == "":
-        raise Quit()
-    reader.drain_lines()   # paste leftovers never answer next prompt
     return line.replace("\x1b[200~", "").replace(
         "\x1b[201~", "").strip()
 
@@ -1133,10 +1135,14 @@ def main(argv):
                 continue
             dispatch(action)
             pause()
-    except Quit:
+    except (Quit, KeyboardInterrupt):
         print()
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        print()
+        sys.exit(0)

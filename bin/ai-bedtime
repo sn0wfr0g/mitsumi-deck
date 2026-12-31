@@ -3220,7 +3220,8 @@ CHOICE_PRESETS = {
         "direction": 1, "alignment": 1, "intensity": 1, "heat": 2,
         "romance": 3}},
     "dark": {"heat": "spicy", "axes": {
-        "direction": 2, "alignment": 3, "intensity": 3, "heat": 1}},
+        "direction": 2, "alignment": 3, "intensity": 3, "heat": 1,
+        "dark": 3}},
     "chaotic": {"heat": "spicy", "axes": {
         "direction": 2, "alignment": 1, "intensity": 2, "heat": 1,
         "weirdness": 3}},
@@ -3289,6 +3290,9 @@ def adventure_state(story):
         adv.setdefault("isolated", None)
         adv.setdefault("steering", "")
         adv.setdefault("decision_seq", 0)
+        # One-shot listener-written choice set (##OPTIONS## / /options);
+        # consumed at the next decision, then generation resumes.
+        adv.setdefault("next_options", None)
         # None = default by mode (buzz in adventure, silent in drift).
         adv.setdefault("phone_buzz", None)
         if not isinstance(adv.get("axes"), dict):
@@ -3482,6 +3486,187 @@ def parse_choices(raw, count=4):
     return choices
 
 
+# Intensity scale for choice calibration. The failure mode this fixes
+# (Jimi, 2026-12-31): choices were "always really tame or REALLY
+# nasty like guro" -- with no definitions, the model treated heat as
+# a binary (chaste vs extreme) instead of a dial with a middle.
+# Definitions describe the register of the CHOICE (an action offered),
+# not graphic prose. Filthy is explicit/crude, never gore or cruelty
+# by itself; extremes need the dark axis or tags to ask for them.
+HEAT_SCALE = {
+    "clean": "tame: warmth, affection, tension, a held look or a "
+             "hand kept a moment too long; no sexual content "
+             "(register: 'Walk her home the long way')",
+    "flirty": "teasing and suggestive: banter with intent, a kiss "
+              "offered or stolen, clothing noticed; desire implied, "
+              "nothing explicit (register: 'Tell her the dress is "
+              "unfair, and mean it')",
+    "spicy": "clear mutual desire between adults: touching with "
+             "intent, undressing begun, going somewhere private; "
+             "acts implied or begun, not described in detail "
+             "(register: 'Pull her into the pantry and kiss her "
+             "like you mean it')",
+    "extra": "explicit adult desire: sexual acts named plainly as "
+             "the action chosen, dirty talk welcome; the choice "
+             "itself stays one line, not graphic anatomy detail "
+             "(register: 'Ask her upstairs and say exactly why')",
+    "filthy": "crude and explicit: filthy talk, kink already in "
+              "the tags, no coyness; still consenting adults and "
+              "still about desire -- filthy is NOT gore, cruelty, "
+              "or degradation (register: 'Tell her what you want "
+              "her to beg for')",
+}
+
+_DARK_AXIS_NAMES = ("dark", "darkness", "gore", "guro", "horror",
+                    "cruelty", "violence")
+_DARK_TAG_RE = re.compile(
+    r"\b(gore|guro|torture|cruel\w*|horror|blood\w*|violent|"
+    r"violence|dark)\b", re.IGNORECASE)
+_NO_DARK_RE = re.compile(
+    r"\b(no|avoid|never|without)\b[^,;]{0,24}\b(gore|guro|torture|"
+    r"cruel\w*|violence|blood)\b", re.IGNORECASE)
+
+
+def dark_extremes_requested(story):
+    """True only when the listener asked for dark/extreme content:
+    a dark-family axis weighted >= 2, or steering tags naming it.
+    Heat alone (even filthy) never requests gore/cruelty."""
+    adv = adventure_state(story)
+    for name, axis in (adv.get("axes") or {}).items():
+        if name.lower() in _DARK_AXIS_NAMES \
+                and axis.get("on", True) \
+                and axis.get("weight", 0) >= 2:
+            return True
+    steering = "%s %s" % (story.tags or "",
+                          getattr(story, "custom_prompt", "") or "")
+    if _NO_DARK_RE.search(steering):
+        return False
+    return bool(_DARK_TAG_RE.search(story.tags or ""))
+
+
+def heat_span(heat, count):
+    """Adjacent intensity levels for a choice set: mostly the set
+    level, the rest one step either side -- never both extremes.
+    Clean never jumps past flirty; filthy never drops to clean."""
+    heat = normalize_heat(heat) or "clean"
+    count = max(1, int(count or 4))
+    idx = HEAT_LEVELS.index(heat)
+    levels = [heat] * count
+    if count >= 3:
+        if idx > 0:
+            levels[0] = HEAT_LEVELS[idx - 1]
+        if idx < len(HEAT_LEVELS) - 1:
+            levels[-1] = HEAT_LEVELS[idx + 1]
+    elif count == 2 and idx < len(HEAT_LEVELS) - 1:
+        levels[-1] = HEAT_LEVELS[idx + 1]
+    return levels
+
+
+def calibration_text(story, count):
+    """The intensity-scale block for the choice prompt."""
+    adv = adventure_state(story)
+    heat = normalize_heat(adv.get("heat")) or "clean"
+    span = heat_span(heat, count)
+    lines = [
+        "INTENSITY CALIBRATION (the middle of the dial is the "
+        "point; do not bounce between chaste and extreme):",
+    ]
+    for level in HEAT_LEVELS:
+        mark = " <-- listener's level" if level == heat else ""
+        lines.append("- %s: %s%s" % (level, HEAT_SCALE[level], mark))
+    lines.append(
+        "Span for this set of %d: %s. Most choices sit AT %s, the "
+        "rest one step adjacent -- never a tame choice and a "
+        "shocking choice in the same set, and never jump two "
+        "levels. If %s is set, choices must actually read %s, not "
+        "chaste with a wink; equally, do not overshoot into the "
+        "next level up beyond the one adjacent slot."
+        % (count, ", ".join(span), heat, heat, heat))
+    if dark_extremes_requested(story):
+        lines.append(
+            "The listener weighted dark / tagged dark content, so "
+            "dark or violent choices are allowed where the scene "
+            "supports them -- still grounded, still this scene.")
+    else:
+        lines.append(
+            "AVOID EXTREMES: no gore, guro, torture, cruelty, "
+            "mutilation, or degradation in any choice. Heat is "
+            "about desire, not harm; filthy never means violent. "
+            "Dark content appears only when the listener weights "
+            "the dark axis or tags it, which they have not.")
+    return "\n".join(lines)
+
+
+# One-shot listener-written options (##OPTIONS## / /options): the
+# exact choice set for the NEXT decision, presented verbatim, then
+# normal generation resumes. Cap 8 (a phone screen of big buttons).
+MAX_USER_OPTIONS = 8
+
+
+def parse_user_options(text):
+    """Parse ##OPTIONS## / /options text into [{text, tags}, ...].
+
+    One option per line, or pipe-separated on one line (both may
+    mix). Optional leading numbering/bullets are stripped; an
+    optional trailing [tag · tag] is kept as tags. Wording is
+    otherwise verbatim. Empty/dash input means none. Cap 8."""
+    options = []
+    for chunk in re.split(r"[\n|]+", str(text or "")):
+        body = chunk.strip()
+        body = re.sub(r"^(?:\d+\s*[.)]|[-*•])\s*", "", body).strip()
+        if not body or body == "-":
+            continue
+        tags = []
+        tag_match = re.search(r"\[([^\]]+)\]\s*$", body)
+        if tag_match:
+            tags = [t.strip().lower() for t in
+                    re.split(r"[·,/]", tag_match.group(1)) if t.strip()]
+            body = body[:tag_match.start()].strip(" -—")
+        body = " ".join(body.split())
+        if body:
+            options.append({"text": body[:500], "tags": tags[:5]})
+        if len(options) >= MAX_USER_OPTIONS:
+            break
+    return options
+
+
+def set_next_options(story, text):
+    """Queue a one-shot option set for the next decision.
+
+    Accepts raw text or a parsed list. Returns the queued choices
+    ([] when cleared/empty). Replaces any previously queued set."""
+    if isinstance(text, (list, tuple)):
+        options = [{"text": str(o.get("text", ""))[:500],
+                    "tags": list(o.get("tags", []))[:5]}
+                   for o in text if isinstance(o, dict)
+                   and str(o.get("text", "")).strip()]
+        options = options[:MAX_USER_OPTIONS]
+    else:
+        options = parse_user_options(text)
+    with story.lock:
+        adventure_state(story)["next_options"] = options or None
+        story.save_state()
+    return options
+
+
+def take_next_options(story):
+    """Consume the queued one-shot set (once), or None."""
+    with story.lock:
+        adv = adventure_state(story)
+        options = adv.get("next_options")
+        if not options:
+            return None
+        adv["next_options"] = None
+        story.save_state()
+    if isinstance(options, list):
+        parsed = [{"text": str(o.get("text", ""))[:500],
+                   "tags": list(o.get("tags", []))[:5]}
+                  for o in options if isinstance(o, dict)
+                  and str(o.get("text", "")).strip()]
+        return parsed[:MAX_USER_OPTIONS] or None
+    return parse_user_options(options) or None
+
+
 def format_choices(choices):
     lines = ["Choose:"]
     for i, choice in enumerate(choices, 1):
@@ -3560,8 +3745,7 @@ def build_choice_prompt(story, count=None, retry_note=""):
         % ("\n- Exception: the listener weighted lore/chaotic, so "
            "ONE choice may introduce a new element." if wild else ""),
         "Choice axes to draw from: %s." % (", ".join(axes) or "direction"),
-        "Heat level set by the listener: %s. Choices stay at that "
-        "level." % adv["heat"],
+        calibration_text(story, count),
     ]
     if retry_note:
         parts.append(retry_note)
@@ -3606,7 +3790,13 @@ def generate_choices(story, context=None):
 
     Choices naming people/places absent from the story context are
     the random/chaotic failure mode; one retry with the strays named,
-    then keep whichever attempt strayed least."""
+    then keep whichever attempt strayed least.
+
+    A queued ##OPTIONS## one-shot set wins outright: presented
+    verbatim, no model call, consumed exactly once."""
+    queued = take_next_options(story)
+    if queued:
+        return queued
     adv = adventure_state(story)
     known = _choice_context(story)
     best, best_strays = None, None
@@ -4137,7 +4327,8 @@ def apply_adventure_command(story, controls, line):
     line is not one of ours."""
     match = re.match(
         r"^/(mode|choices|heat|isolate|release|dial|align|redefine|"
-        r"savechar|loadchar|pick|fork|ending|endings|novelize|ambience)\b"
+        r"savechar|loadchar|pick|fork|ending|endings|novelize|ambience|"
+        r"options)\b"
         r"\s*(.*)$", str(line or "").strip())
     if not match:
         return None
@@ -4247,6 +4438,27 @@ def apply_adventure_command(story, controls, line):
                 for e in gallery[:10])
         if command == "novelize":
             return "novel exported to %s" % export_novelize(story)
+        if command == "options":
+            if rest.lower() in ("clear", "-", "off", "none"):
+                set_next_options(story, "")
+                return "one-shot options cleared; next decision " \
+                       "generates normally"
+            if not rest:
+                queued = adv.get("next_options")
+                if queued:
+                    return ("one-shot options queued for the next "
+                            "decision: %s (/options clear drops them)"
+                            % "; ".join(o.get("text", "")
+                                        for o in queued))
+                return ("usage: /options first choice | second "
+                        "choice [tags] | third -- your exact set "
+                        "for the next decision only (max %d); "
+                        "/options clear" % MAX_USER_OPTIONS)
+            queued = set_next_options(story, rest)
+            return ("one-shot options queued (%d) for the next "
+                    "decision, verbatim; then generation resumes: %s"
+                    % (len(queued),
+                       "; ".join(o["text"] for o in queued)))
         if command == "ambience":
             if controls is None:
                 return "ambience needs a live run"
@@ -5867,7 +6079,7 @@ def producer(story, context, controls, stop, out, state):
 LIVE_FIELDS = ("title", "cast", "setting", "purpose", "tags",
                "focus", "voice", "beats", "optional", "avoid",
                "twist", "aftermath", "tone", "length", "style",
-               "custom", "minutes", "phone")
+               "custom", "minutes", "phone", "options")
 _LIVE_LABELS = {"title": "Title", "cast": "Cast",
                 "setting": "Setting", "purpose": "Purpose",
                 "focus": "Focus", "beats": "Beats",
@@ -5890,6 +6102,21 @@ def _set_labeled_custom(story, label, value):
 def apply_live_field(story, controls, field, value):
     """Apply one uniform field; returns a status line."""
     field = {"mood": "style", "mins": "minutes"}.get(field, field)
+    if field == "options":
+        # One-shot choice set: newlines are option separators, so
+        # this field must NOT get the whitespace collapse below.
+        raw = str(value or "").strip()
+        if raw.lower() in ("clear", "-", "off", "none"):
+            set_next_options(story, "")
+            return "one-shot options cleared"
+        if not raw:
+            queued = adventure_state(story).get("next_options")
+            return ("one-shot options queued: %s" % "; ".join(
+                o.get("text", "") for o in queued)) if queued else \
+                "no one-shot options queued (##OPTIONS## a | b | c)"
+        queued = set_next_options(story, raw)
+        return ("one-shot options queued (%d) for the next "
+                "decision, verbatim" % len(queued))
     value = " ".join(str(value or "").split())
     if field == "tags":
         if not value:
@@ -5976,9 +6203,13 @@ def tag_input_loop(story, stop, stream, controls=None, reader=None):
                    % len(extras))
             line = first
         elif extras:
-            line = " ".join([first] + [extra.strip()
-                                       for extra in extras
-                                       if extra.strip()])
+            # A ##FIELD## paste keeps its line breaks (##OPTIONS##
+            # is one option per line); other pastes join as prose.
+            joiner = "\n" if "##" in first or any(
+                "##" in extra for extra in extras) else " "
+            line = joiner.join([first] + [extra.strip()
+                                          for extra in extras
+                                          if extra.strip()])
         else:
             line = first
         if not line:
@@ -6179,7 +6410,10 @@ def tag_input_loop(story, stop, stream, controls=None, reader=None):
                    "/isolate <name> /release /dial <name> <dial> "
                    "<-5..5> [slam] /align /redefine <name> <field> "
                    "<value> /savechar /loadchar /fork [choice#] "
-                   "/ending [title] /endings /novelize; at a "
+                   "/ending [title] /endings /novelize "
+                   "/options a | b [tags] | c (your exact one-shot "
+                   "set for the next decision, max 8; /options "
+                   "clear); ##OPTIONS## paste works too; at a "
                    "decision, number picks, r rerolls, u undoes, "
                    "any other text inserts your own.")
         else:
@@ -7347,7 +7581,10 @@ _QUICKFIRE_KEYS = {"tags": "tags", "style": "style", "mood": "style",
                    "optional": "optional", "avoid": "avoid",
                    "twist": "twist", "aftermath": "aftermath",
                    "tone": "tone", "length": "length",
-                   "story": "story"}
+                   "story": "story",
+                   # One-shot listener-written choice set for the
+                   # next decision (see parse_user_options).
+                   "options": "options", "option": "options"}
 
 
 def parse_quickfire(text):
@@ -7807,6 +8044,10 @@ def _menu_own_idea(ui, ask, say, style=None, custom_prompt=""):
         if quick.get("cast"):
             argv += ["--cast", quick["cast"]]
             summary.append("Cast voices: %s" % quick["cast"])
+        if quick.get("options"):
+            argv += ["--options", quick["options"]]
+            summary.append("One-shot options: %d queued"
+                           % len(parse_user_options(quick["options"])))
         resolved_voice = resolve_voice_name(quick.get("voice"))
         if resolved_voice:
             argv += ["--voice", resolved_voice]
@@ -9031,6 +9272,11 @@ def parse_args(argv=None):
                                  "filthy"],
                         help="heat preset (user control, changeable "
                              "live with /heat)")
+    parser.add_argument("--options", metavar="TEXT",
+                        help="one-shot choice set for the first/next "
+                             "decision, pipe-separated, verbatim "
+                             "(max 8); same as ##OPTIONS## in a seed "
+                             "or /options live")
     parser.add_argument("--seed", help="story seed for a new story; "
                         "quickfire/FORMAT SPEC ##FIELD## sections work "
                         "inline (##TITLE## ##CAST## ##TAGS## ...)")
@@ -9225,6 +9471,9 @@ def main(argv=None):
                     args.minutes = float(quick["minutes"])
                 except ValueError:
                     pass
+            if quick.get("options") and not getattr(
+                    args, "options", None):
+                args.options = quick["options"]
         story = new_story(seed or DEFAULT_SEED, model,
                           style=args.style) if args.style else \
             new_story(seed or DEFAULT_SEED, model)
@@ -9245,6 +9494,11 @@ def main(argv=None):
         set_mode(story, args.mode or "adventure")
     if getattr(args, "heat", None):
         set_heat(story, args.heat)
+    if getattr(args, "options", None):
+        queued = set_next_options(story, args.options)
+        if queued:
+            print("One-shot options queued (%d) for the next "
+                  "decision." % len(queued))
     for fix in args.fixes or ():
         story.add_correction(fix)  # drops unspoken saved lookahead
     if getattr(args, "cast", None):

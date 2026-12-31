@@ -694,7 +694,7 @@ def library_manager():
         print(ST.warn("Library Manager is not installed yet - "
                       "no ai-library command found."))
         return 127
-    return run([lib])
+    return run([lib, "pick"])
 
 
 def quick_card():

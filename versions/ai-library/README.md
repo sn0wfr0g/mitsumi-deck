@@ -64,3 +64,15 @@ listed as corrupt with a repair hint, never hidden or auto-fixed.
 
 `python3 -m unittest test-ai-library` — temp-dir fixtures, invented
 content only.
+
+## Build-off actions (2026-12-31)
+
+`g<n>` in the picker is build-off (the old g): story → resume /
+fork-and-resume / continue as adventure / novelize; prompt,
+character, tag, preset, blend → start bedtime/adventure/drift.
+Direct keys: `r<n>` resume, `k<n>` fork, `a<n>` adventure,
+`n<n>` novelize, `b<n>` bedtime, `d<n>` drift, `u<n>` default.
+CLI: `ai-library use <ref> --action fork|adventure|novelize|start
+--mode bedtime|adventure|drift --minutes N --dry-run|--run`.
+Default print-only; `--run` launches, `--dry-run` never does.
+Novelize writes `exports/<slug>-novel.md` beside the story.
