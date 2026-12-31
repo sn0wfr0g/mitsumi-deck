@@ -3162,7 +3162,12 @@ def chapter_title(story, number):
                  and any(ch.isalpha() for ch in w)]
         if len(words) >= 2:
             return " ".join(w[:1].upper() + w[1:] for w in words[:4])
-    return _CHAPTER_FALLBACKS[(number - 1) % len(_CHAPTER_FALLBACKS)]
+    # Last resort only, rotated by story identity so every story
+    # does not open on the same canned title.
+    ident = str(getattr(story, "dir", "") or seed or number)
+    offset = sum(ident.encode("utf-8", "ignore")) % len(_CHAPTER_FALLBACKS)
+    return _CHAPTER_FALLBACKS[(offset + number - 1)
+                              % len(_CHAPTER_FALLBACKS)]
 
 
 def rewind_offset(text, spoken, minutes):
