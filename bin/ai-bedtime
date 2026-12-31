@@ -5068,8 +5068,14 @@ def take_chunk(buffer, max_chars=TTS_CHARS, force=False):
 
 # --------------------------------------------------------------- audio --
 
+class UnspeakableChunk(BedtimeError):
+    """Chunk has no speakable text; skip it, never retry."""
+
+
 def synthesize(text, voice, speed, deadline=None, stop=None,
                fallback_voice=None):
+    if not any(ch.isalnum() for ch in str(text or "")):
+        raise UnspeakableChunk("no speakable text in chunk")
     payload = {
         "model": "kokoro",
         "input": text,
@@ -5098,6 +5104,8 @@ def synthesize(text, voice, speed, deadline=None, stop=None,
             return data
         except BedtimeError as exc:
             last = exc
+            if "no speakable text" in str(exc):
+                raise UnspeakableChunk(str(exc))
         attempt += 1
         # A voice the server does not serve is rejected at once with
         # a 4xx naming the voice; don't retry it for minutes.
@@ -5621,9 +5629,12 @@ def _tts(story, controls, stop, out, pipeline, errors):
                 continue
             voice = story.voice_for(speaker, controls.voice) \
                 if speaker else controls.voice
-            audio = synthesize(spoken, voice, controls.sleep_speed(),
-                               deadline=controls.deadline, stop=stop,
-                               fallback_voice=controls.voice)
+            try:
+                audio = synthesize(spoken, voice, controls.sleep_speed(),
+                                   deadline=controls.deadline, stop=stop,
+                                   fallback_voice=controls.voice)
+            except UnspeakableChunk:
+                continue
             item = {"text": spoken, "start": start, "end": offset,
                     "audio": audio, "duration": wav_duration(audio, spoken)}
             while not stop.is_set() and not controls.stop_requested.is_set():
