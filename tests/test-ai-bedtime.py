@@ -1344,7 +1344,7 @@ class EndingStyleTests(unittest.TestCase):
         self.assertEqual(list(bed.STYLES),
                          ["cozy", "comedy", "vasquez", "dilworth",
                           "culdesac", "vaudeville", "grossout", "harbor",
-                          "mundane"] + list(bed.ADULT_STYLES)
+                          "mundane", "hard"] + list(bed.ADULT_STYLES)
                          + ["fantasy", "custom"])
         for style in bed.STYLES:
             self.assertIn(style, bed.EPISODE_HOOKS)
@@ -4804,6 +4804,35 @@ class PresetHardTests(unittest.TestCase):
                 {"preset": "hard"}))
         self.assertNotIn(bed.HARD_TONE, merged)  # counted once
 
+    def test_hard_generate_once_and_episode_prompt(self):
+        prompts = []
+        old = bed.http_json
+        def fake(method, url, payload=None, timeout=5):
+            prompts.append(payload["prompt"])
+            return {"results": [{"text": "She shifts. He waits. "
+                                         "The credits run out."}]}
+        bed.http_json = fake
+        self.addCleanup(setattr, bed, "http_json", old)
+        # attempt 1 = nudge strategy: exercises NUDGES["hard"].
+        out = bed.generate_once("a sofa, late", "The credits ran.",
+                                24576, attempt=1, style="hard")
+        self.assertIn("credits", out)
+        self.assertIn("flat and dry", prompts[0])
+        prompt = bed.build_episode_prompt(
+            "a sofa, late", "", style="hard", variant=0)
+        self.assertIn("practical interruption", prompt)
+        self.assertIn("Filthy, flat, dry", prompt)
+
+    def test_all_styles_present_in_all_tables(self):
+        for style in bed.STYLES:
+            self.assertIn(style, bed.NUDGES, style)
+            self.assertIn(style, bed.EPISODE_HOOKS, style)
+            self.assertTrue(bed.NUDGES[style], style)
+            self.assertTrue(bed.EPISODE_HOOKS[style], style)
+        # Fallback: unknown style never KeyErrors either table.
+        prompt = bed.build_episode_prompt("seed", "", style="nope")
+        self.assertIn("seed", prompt)
+
 
 class SpecValidatorTests(unittest.TestCase):
     """Dec 31 2026: Jimi's 38-rule pre-accept validator, hard fail
@@ -4872,6 +4901,106 @@ The credits run and Nadia sits beside Haddad on the sofa. (The fridge hums.) His
         self.assertEqual(
             bed.format_spec_validation(
                 bed.validate_spec(self.PASSING)), "PASS")
+
+    def test_rule37_standing_set_exempt_setting_audited(self):
+        # Category/standing tags can never be word-matched in
+        # BEATS; only the setting/action set is audited.
+        standing = ("F/M, M/F, F/F, M/M, Adult, Explicit, PWP, "
+                    "Smut, Established Relationship, Mature, "
+                    "Erotica, One-Shot, AU, Canon, First Person, "
+                    "sofa, blanket, lamp, glasses, evening, credits")
+        text = self.PASSING.replace(
+            "sofa, blanket, lamp, glasses, evening, credits",
+            standing)
+        self.assertEqual(bed.validate_spec(text), [])
+        for tag in ("F/M", "m/f", "F/F/M", "Adult", "explicit",
+                    "PWP", "Smut", "Established Relationship",
+                    "pre-relationship", "hurt/comfort"):
+            self.assertTrue(bed._spec_is_standing_tag(tag), tag)
+        for tag in ("Evening", "Wet", "Clothed Sex", "Sofa",
+                    "Dirty Talk", "Adult Sex"):
+            self.assertFalse(bed._spec_is_standing_tag(tag), tag)
+        # An unused setting/action tag still fails rule 37, and
+        # the standing tags are not named in the failure.
+        unused = text.replace("evening, credits",
+                              "evening, credits, moonlight")
+        failures = bed.validate_spec(unused)
+        self.assertIn(37, [r for r, _m in failures])
+        msg = [m for r, m in failures if r == 37][0]
+        self.assertIn("moonlight", msg)
+        self.assertNotIn("Adult", msg)
+        self.assertNotIn("Established Relationship", msg)
+        out = bed.format_spec_validation(failures)
+        self.assertIn("Rule 37 HEURISTIC:", out)
+
+    def test_rule37_stemming_and_act_synonyms(self):
+        # Beats read like beats: stemmed and synonym wording
+        # counts as a tag being used (Jimi, 2026-12-31).
+        beats = ("his fingers in her, thumb on her clit, comes "
+                 "the first time, goes down on her, mouth on "
+                 "her, pushes into her slowly, comes again")
+        for tag in ("Fingering", "Clit Play", "Oral Sex",
+                    "Slow Penetration", "Multiple Orgasms",
+                    "Cunnilingus"):
+            self.assertTrue(
+                bed._spec_tag_used(tag, beats), tag)
+        # Stemming alone: slowly~slow, fingers~fingering.
+        self.assertEqual(bed._spec_stem("fingering"),
+                         bed._spec_stem("fingers"))
+        self.assertEqual(bed._spec_stem("slowly"),
+                         bed._spec_stem("slow"))
+        self.assertEqual(bed._spec_stem("orgasms"),
+                         bed._spec_stem("orgasm"))
+        # Multiple by two events, no "again" needed.
+        self.assertTrue(bed._spec_tag_used(
+            "Multiple Orgasms",
+            "she comes, then later she comes"))
+        # Genuinely unused act tags still fail.
+        for tag in ("Fingering", "Oral Sex", "Multiple Orgasms",
+                    "Moonlight"):
+            self.assertFalse(
+                bed._spec_tag_used(tag, "they sit on the sofa"),
+                tag)
+        # End to end: act tags on the passing fixture pass when
+        # the beats carry the natural wording.
+        text = self.PASSING.replace(
+            "sofa, blanket, lamp, glasses, evening, credits",
+            "sofa, blanket, lamp, glasses, evening, credits, "
+            "Fingering, Clit Play, Oral Sex, Slow Penetration, "
+            "Multiple Orgasms")
+        text = text.replace(
+            "She laughs and looks away [tics]",
+            "She laughs and looks away [tics]")
+        failures = bed.validate_spec(text)
+        msg = [m for r, m in failures if r == 37]
+        self.assertTrue(msg)  # beats lack the acts: still audited
+        self.assertIn("Fingering", msg[0])
+
+    def test_rule16_two_sentences_second_capped_eight(self):
+        # One rung per beat, max two sentences, second capped at
+        # eight words (Jimi, 2026-12-31). Beat at the limit is
+        # fine: "She passes him the glass." is five words.
+        beat = "- The glasses stay on the floor."
+        two_ok = ("- He finishes and stays there. "
+                  "She passes him the glass.")
+        self.assertNotIn(16, self.rules(
+            self.PASSING.replace(beat, two_ok)))
+        eight = ("- He finishes and stays there. "
+                 "She passes him the glass without a word.")
+        self.assertNotIn(16, self.rules(
+            self.PASSING.replace(beat, eight)))
+        nine = ("- He finishes and stays there. "
+                "She passes him the glass without saying a word.")
+        self.assertIn(16, self.rules(
+            self.PASSING.replace(beat, nine)))
+        three = ("- He finishes and stays there. "
+                 "She passes him the glass. Neither speaks.")
+        self.assertIn(16, self.rules(
+            self.PASSING.replace(beat, three)))
+        # Single-sentence beats of any length still pass rule 16.
+        long_one = ("- " + " ".join(["word"] * 40) + ".")
+        self.assertNotIn(16, self.rules(
+            self.PASSING.replace(beat, long_one)))
 
     def test_sofa_like_fails_preset_and_axis_not_heat(self):
         sofa = self.PASSING.replace(

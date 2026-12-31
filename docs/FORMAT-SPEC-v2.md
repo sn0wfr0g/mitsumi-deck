@@ -30,10 +30,10 @@ A field with nothing to say gets a dash, not deletion.
 - CAST: fixed blocks of fact, never action. Girl (name, age, appearance top-down, build, temperament, tics), man (name, age, job, one marker, three adjectives, how he behaves toward her), narrator (three adjectives, what they do, the one thing they never do). Three entries minimum, that order.
 - SETTING: location, props, hazard, recurring sound. 1-3 lines.
 - PURPOSE: 2-4 sentences, what it is and where it goes. No dialogue, no clothing list.
-- TAGS: comma list, no line breaks. Standing set first, setting set second.
+- TAGS: comma list, no line breaks. Standing set first, setting set second. Validator rule 37 (HEURISTIC) audits only the setting/action set for use in BEATS or OPTIONAL; the standing set is exempt because category tags can never be word-matched in BEATS. The standing set is a closed, explicit list in the validator (`_SPEC_STANDING_TAGS` in ai-bedtime): pairing tags (`F/M`, `M/F`, `F/F`, `M/M`, …) plus category tags such as `Adult`, `Explicit`, `PWP`, `Smut`, `Established Relationship`, rating/genre/form/relationship-status/point-of-view categories (`Mature`, `Erotica`, `One-Shot`, `AU`, `Canon`, `First Person`, …). A tag not in that set is audited, however abstract it feels; new categories are added to the list in the open, not by widening the heuristic. Rule 37 matching is stemmed with a small closed synonym map for act tags (`_SPEC_TAG_SYNONYMS` in ai-bedtime), so beats read like beats: `Fingering` is used by “fingers”, `Clit Play` by “clit”, `Oral Sex` by “mouth”/“goes down”, `Slow Penetration` by “pushes into her slowly”, `Multiple Orgasms` by “comes the first time” + “comes again”. Generic filler (`play`, `sex`) carries no audit weight alone. The audit corpus is BEATS, OPTIONAL and SETTING, so a setting tag used in SETTING (e.g. `Evening` in “late evening”) counts.
 - FOCUS: 4-6 sentences on what prose must spend words on. Contradiction, clothing damage in order, one size beat, one prop, one narrator tell.
 - VOICE: allowed vocabulary, tics, banned words, phrases she repeats verbatim.
-- BEATS: one line per rung, in order, 6-10 lines.
+- BEATS: one line per rung, in order, 6-10 lines. Validator rule 16: max two sentences per beat, second sentence capped at eight words.
 - OPTIONAL: comma list of what piece may use but isn't obliged to. Anything not listed here and not in TAGS still considered available.
 - AVOID: permanent avoidances first, then setting-specific.
 - TWIST: 3-4 sentences, hazard made real, nothing structural.

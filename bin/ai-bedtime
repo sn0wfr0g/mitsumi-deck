@@ -5132,6 +5132,14 @@ EPISODE_HOOKS = {
         "a new object that matters", "a change of plan",
         "a self-contained new scene",
     ),
+    "hard": (
+        "a practical interruption nobody explains away",
+        "a blunt decision made without discussion",
+        "clothing dealt with in order, nothing dressed up",
+        "a sound from the hall, listened to, then ignored",
+        "a glass, a lamp, a door: one object knocked, left, or used",
+        "the scene ending practical, not tender",
+    ),
 }
 
 EPISODE_HOOKS.update({k: v["hooks"] for k, v in ADULT_STYLE_DATA.items()})
@@ -5142,7 +5150,7 @@ def build_episode_prompt(seed, text, context=None, tags="", bible="",
                          style=DEFAULT_STYLE, variant=0, custom_prompt=""):
     """Opening / new-episode prompt with no terminal tail to continue."""
     style = normalize_style(style)
-    hooks = EPISODE_HOOKS[style]
+    hooks = EPISODE_HOOKS.get(style) or EPISODE_HOOKS[DEFAULT_STYLE]
     hook = hooks[variant % len(hooks)]
     prompt = INSTRUCTIONS
     if narrator == "mitsumi" and style == "cozy":
@@ -5607,6 +5615,19 @@ NUDGES = {
         "Let time pass and begin the next stretch.",
         "Start a self-contained new scene with the same characters.",
     ),
+    "hard": (
+        "",
+        "Continue flat and dry. Report the next action, not the "
+        "sensation. No warmth, no feelings stated.",
+        "She stays inarticulate. He does not explain. Short lines, "
+        "crude anatomical words where the tags call for them.",
+        "Deal with the next piece of clothing or the next practical "
+        "obstacle in order. Nothing dressed up.",
+        "An interruption is listened to, decided on, and either "
+        "stops things or does not. No soft landing.",
+        "End the stretch practical, not tender. No sweet ending, "
+        "no butterflies, no conclusion speech.",
+    ),
 }
 
 NUDGES.update({k: ("",) + v["nudges"]
@@ -5655,7 +5676,7 @@ def generate_once(seed, text, context=None, attempt=0, tags="", bible="",
                              custom_prompt)
                    + "]\n\n")
     else:
-        nudges = NUDGES[style]
+        nudges = NUDGES.get(style) or NUDGES[DEFAULT_STYLE]
         prompt = build_prompt(
             seed, text, context, tags=tags,
             nudge=nudges[attempt % len(nudges)], bible=bible,
@@ -7504,7 +7525,7 @@ button:disabled{opacity:.45}</style></head><body>
 <label>Ambience</label><select id=amb onchange="c('ambience',this.value)">
 <option>off</option><option>rain</option><option>train</option><option>city</option></select>
 <label>Style</label><select id=sty onchange="c('style',this.value)">
-<option>cozy</option><option>comedy</option><option>vasquez</option><option>dilworth</option><option>culdesac</option><option>vaudeville</option><option>grossout</option><option>harbor</option><option>mundane</option><option>deadpan</option><option>pulp</option><option>multiverse</option><option>retrofuture</option><option>spybanter</option><option>uncanny</option><option>shaman</option><option>brutal</option><option>psychedelic</option><option>satire</option><option>melancholy</option><option>punshop</option><option>dry</option><option>legal</option><option>sketch</option><option>improv</option><option>minimal</option><option>darkmoral</option><option>swamp</option><option>monsterdesk</option><option>fantasy</option><option>custom</option></select>
+<option>cozy</option><option>comedy</option><option>vasquez</option><option>dilworth</option><option>culdesac</option><option>vaudeville</option><option>grossout</option><option>harbor</option><option>mundane</option><option>hard</option><option>deadpan</option><option>pulp</option><option>multiverse</option><option>retrofuture</option><option>spybanter</option><option>uncanny</option><option>shaman</option><option>brutal</option><option>psychedelic</option><option>satire</option><option>melancholy</option><option>punshop</option><option>dry</option><option>legal</option><option>sketch</option><option>improv</option><option>minimal</option><option>darkmoral</option><option>swamp</option><option>monsterdesk</option><option>fantasy</option><option>custom</option></select>
 <label>Narrator</label><select id=nar onchange="c('narrator',this.value)"></select>
 <label><input id=voices type=checkbox checked style="width:auto"
  onchange="c('voices',this.checked)"> Character voices</label>
@@ -8505,6 +8526,39 @@ _SPEC_PRESETS = ("cozy", "romantic", "dark", "chaotic", "lore",
 _SPEC_AXES = ("direction", "alignment", "intensity", "heat",
               "romance", "dark", "weirdness", "lore", "dirty-talk",
               "chaotic", "hard")
+# Rule 37 standing-set exemption (Jimi, 2026-12-31): category /
+# standing tags classify the piece (pairing, rating, genre, form,
+# relationship status, point of view) and can never be word-matched
+# in BEATS, so they are exempt from the BEATS/OPTIONAL audit.
+# Only the setting/action set is audited. This is a closed,
+# explicit set (normalized: lowercase, single spaces); a tag not
+# listed here -- and not a pairing tag like F/M, M/F, F/F, M/M --
+# is audited, however abstract it feels. Add a category here, in
+# the open, rather than widening the heuristic.
+_SPEC_STANDING_TAGS = frozenset((
+    # pairing / orientation categories (F/M-style pairings are
+    # matched by pattern in _spec_is_standing_tag)
+    "het", "slash", "femslash", "gen", "pre-slash", "pre slash",
+    # rating / heat categories
+    "adult", "explicit", "explicit content", "mature", "nsfw",
+    "sfw", "erotica", "erotic", "smut", "pwp",
+    "porn without plot", "porn-without-plot",
+    # genre / form categories
+    "romance", "fluff", "angst", "hurt/comfort", "hurt comfort",
+    "comedy", "drama", "one-shot", "one shot", "oneshot",
+    "drabble", "vignette", "au", "alternate universe",
+    "canon", "canon divergence", "canon compliant",
+    "oc", "original character", "original characters",
+    "reader insert", "reader-insert",
+    # relationship-status categories
+    "established relationship", "established couple",
+    "pre-relationship", "pre relationship",
+    "developing relationship", "married couple",
+    "existing relationship",
+    # point-of-view / tense categories
+    "pov", "first person", "second person", "third person",
+    "present tense", "past tense",
+))
 _SPEC_HEAT_WORDS = {"clean": 0, "flirty": 1, "spicy": 2, "extra": 3,
                     "filthy": 4, "max": 4}
 _SPEC_ADJECTIVES = frozenset(
@@ -8539,6 +8593,101 @@ def _spec_lines(text):
 def _spec_word(phrase, text):
     return bool(re.search(r"\b%s\b" % re.escape(str(phrase).lower()),
                           str(text or "").lower()))
+
+
+def _spec_is_standing_tag(tag):
+    """Rule 37: True for a category/standing tag (see
+    _SPEC_STANDING_TAGS) or a pairing tag (F/M, M/F, F/F, M/M,
+    F/F/M, ...). Standing tags are exempt from the BEATS/OPTIONAL
+    word-match audit; everything else is audited."""
+    norm = " ".join(str(tag or "").strip().lower().split())
+    if re.fullmatch(r"[fm](/[fm])+", norm):
+        return True
+    return norm in _SPEC_STANDING_TAGS
+
+
+# Rule 37 stemming + act synonyms (Jimi, 2026-12-31): beats read
+# like beats, not like a tag list, so tag words and BEATS/OPTIONAL
+# words are light-stemmed before matching (fingering ~ fingers,
+# slowly ~ slow, orgasms ~ orgasm) and a small, closed synonym map
+# covers act tags whose natural beat wording shares no stem with
+# the tag (oral ~ mouth / goes down, penetration ~ pushes into,
+# orgasm ~ comes). Generic tag filler ("play", "sex") carries no
+# audit weight on its own; the specific word beside it does
+# (clit play audits clit, oral sex audits oral). "multiple" is
+# satisfied by repetition language (again / second / twice) or by
+# two or more come/orgasm events in the beats ("comes the first
+# time" + "comes again"). Closed map: add synonyms here, in the
+# open, rather than widening the heuristic.
+_SPEC_TAG_FILLER = frozenset(("play", "sex"))
+_SPEC_TAG_SYNONYMS = {
+    "oral": (("mouth", "tongue", "cunnilingus", "fellatio",
+              "lick"), (r"go(?:es)? down",)),
+    "penetration": (("penetrat", "thrust", "enter", "inside"),
+                    (r"push\w* into", r"into her", r"inside her")),
+    "vaginal": (("vaginal", "penetrat", "inside"),
+                (r"push\w* into her", r"inside her")),
+    "orgasm": (("orgasm", "come", "came", "climax"), ()),
+    "orgasms": (("orgasm", "come", "came", "climax"), ()),
+    "multiple": (("again", "second", "twice", "repeat"), ()),
+    "fingering": (("finger", "thumb"), ()),
+    "clit": (("clit", "clitoris"), ()),
+    "cunnilingus": (("mouth", "tongue", "lick"),
+                    (r"go(?:es)? down",)),
+    "fellatio": (("mouth", "tongue", "lick"),
+                  (r"go(?:es)? down",)),
+}
+
+
+def _spec_stem(word):
+    """Light stem: strip one inflectional suffix so fingering /
+    fingers / fingered, slowly / slow, orgasms / orgasm match.
+    Deliberately crude; rule 37 is HEURISTIC."""
+    word = str(word or "").lower()
+    for suffix in ("ing", "edly", "ed", "ies", "es", "ly", "s"):
+        if word.endswith(suffix) and len(word) - len(suffix) >= 3:
+            word = word[:-len(suffix)]
+            if suffix == "ies":
+                word += "y"
+            break
+    if len(word) >= 4 and word.endswith("e"):
+        word = word[:-1]  # come/comes -> com
+    # undouble a final consonant left by -ing/-ed (stopping->stop)
+    if len(word) >= 4 and word[-1] == word[-2] \
+            and word[-1] not in "aeious":
+        word = word[:-1]
+    return word
+
+
+def _spec_tag_used(tag, beats_optional):
+    """Rule 37: True when every auditable word of a setting/action
+    tag is used in BEATS/OPTIONAL, by stem or by the closed
+    synonym map above."""
+    text = str(beats_optional or "").lower()
+    text_stems = {_spec_stem(w) for w in re.findall(r"[a-z]+", text)}
+    words = [w for w in re.findall(r"[a-z]+", str(tag).lower())
+             if len(w) > 2 and w not in _SPEC_TAG_FILLER]
+    if not words:  # filler-only tag (e.g. bare "Sex"): audit it raw
+        words = [w for w in re.findall(r"[a-z]+", str(tag).lower())
+                 if len(w) > 2]
+    if not words:
+        return False
+    for word in words:
+        if _spec_stem(word) in text_stems:
+            continue
+        stems, phrases = _SPEC_TAG_SYNONYMS.get(word, ((), ()))
+        if any(_spec_stem(s) in text_stems for s in stems):
+            continue
+        if any(re.search(r"\b%s\b" % p, text) for p in phrases):
+            continue
+        # multiple orgasms: two come/orgasm events count even
+        # without the word "again".
+        if word == "multiple" and len(re.findall(
+                r"\b(?:comes?|came|orgasms?|climax\w*)\b",
+                text)) >= 2:
+            continue
+        return False
+    return True
 
 
 def _spec_heat_ok(value):
@@ -8704,7 +8853,9 @@ def validate_spec(text):
         if len(set(adjectives)) < 3:
             missing.append("three adjectives")
         if not re.search(r"toward her|with her|to her|her\b.*"
-                         r"(talks|speaks|waits|listens)|behaves", low):
+                         r"(talks|speaks|waits|listens)|behaves|"
+                         r"(waits|waiting) for her|hurry her|"
+                         r"lets her|takes over", low):
             missing.append("how he behaves toward her")
         if missing:
             _spec_fail(failures, 9, "man block missing: %s"
@@ -8791,9 +8942,15 @@ def validate_spec(text):
     beats = _spec_lines(field("BEATS")) if present("BEATS") else []
     if not 6 <= len(beats) <= 10:
         _spec_fail(failures, 16, "BEATS is 6-10 lines")
-    elif any(len(_spec_sentences(b)) > 2 or len(b.split()) > 30
-             for b in beats):
-        _spec_fail(failures, 16, "each BEAT is one rung, ascending")
+    elif any(len(sents) > 2
+             or (len(sents) == 2 and len(sents[1].split()) > 8)
+             for sents in (_spec_sentences(b.lstrip("- ").strip())
+                           for b in beats)):
+        # Rule 16 (Jimi, 2026-12-31): one rung per beat, max two
+        # sentences, second sentence capped at eight words.
+        _spec_fail(failures, 16, "each BEAT is one rung, ascending; "
+                                 "max two sentences, second capped "
+                                 "at eight words")
     optional = field("OPTIONAL")
     if optional != "-" and (not present("OPTIONAL")
                             or "," not in optional):
@@ -9017,17 +9174,27 @@ def validate_spec(text):
         if wpm > 200:
             _spec_fail(failures, 36, "MINUTES/LENGTH imply %.0f wpm, "
                                      "above 200" % wpm)
-    beats_optional = (" ".join(beats) + " " + optional).lower()
+    # Setting tags may be used in SETTING itself (Evening in
+    # "late evening"); action tags still land in BEATS/OPTIONAL
+    # in practice. Corpus is all three.
+    beats_optional = (" ".join(beats) + " " + optional
+                      + " " + setting).lower()
     unused = []
     for tag in tag_entries:
-        words = [w for w in re.findall(r"[a-z]+", tag.lower())
-                 if len(w) > 2]
-        if not words or not all(_spec_word(w, beats_optional)
-                                for w in words):
+        # Standing/category tags are exempt (rule 37 exemption):
+        # they classify the piece and can never be word-matched
+        # in BEATS. Audit only the setting/action set.
+        if _spec_is_standing_tag(tag):
+            continue
+        # Stemmed + synonym match: beats read like beats, so
+        # fingering is used by "fingers", oral by "mouth".
+        if not _spec_tag_used(tag, beats_optional):
             unused.append(tag)
     if unused:
-        _spec_fail(failures, 37, "TAGS not used in BEATS or "
-                                 "OPTIONAL: %s" % ", ".join(unused))
+        _spec_fail(failures, 37, "setting/action TAGS not used in "
+                                 "BEATS, OPTIONAL or SETTING "
+                                 "(standing set exempt): %s"
+                                 % ", ".join(unused))
     if re.search(r"\bromance\b|\bromantic\b", avoid.lower()):
         romance = re.findall(
             r"\b(love|loving|romantic|tender|darling|sweetheart|"
