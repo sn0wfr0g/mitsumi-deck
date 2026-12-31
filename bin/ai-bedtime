@@ -4073,7 +4073,9 @@ def adventure_guidance(story):
     parts = []
     if adv.get("steering"):
         parts.append("The listener chose: %s. Honor that choice "
-                     "literally in this passage." % adv["steering"])
+                     "literally and silently in this passage; never "
+                     "quote the choice wording or say the listener "
+                     "chose anything." % adv["steering"])
     if adv["mode"] in ("adventure", "drift"):
         parts.append(
             "End the passage on a decision point, never mid-sentence "
@@ -4647,7 +4649,7 @@ def apply_adventure_command(story, controls, line):
 
 INSTRUCTIONS = """Write one passage of a long serialized story for an adult.
 
-Continuous prose only. SPEAKER MARKERS ARE REQUIRED: every single time a named character speaks quoted dialogue, put a speaker marker in double square brackets immediately before their quoted words, exactly like: [[Mara]] "The rain sounds nice." No exceptions -- unmarked dialogue is read in the wrong voice. Mark EVERY line of dialogue, even short ones, even when the speaker seems obvious from context, even in rapid back-and-forth exchanges: [[Jon]] "You came back." [[Mara]] "I never left." Use the character's exact name, the same spelling every time. Mark only quoted dialogue, never narration. Output story prose only: no thinking, reasoning, analysis, planning, or meta commentary, tagged or untagged, and never narrate decisions about the prompt, tags, style, or heat. Never address the listener, ask the listener a question, offer choices, mention an AI or a prompt, explain what you are doing, summarize, or bring the story to a final ending. Do not repeat passages."""
+Continuous prose only. SPEAKER MARKERS ARE REQUIRED: every single time a named character speaks quoted dialogue, put a speaker marker in double square brackets immediately before their quoted words, exactly like: [[Mara]] "The rain sounds nice." No exceptions -- unmarked dialogue is read in the wrong voice. Mark EVERY line of dialogue, even short ones, even when the speaker seems obvious from context, even in rapid back-and-forth exchanges: [[Jon]] "You came back." [[Mara]] "I never left." Use the character's exact name, the same spelling every time. Mark only quoted dialogue, never narration. Output story prose only: no thinking, reasoning, analysis, planning, or meta commentary, tagged or untagged, and never narrate decisions about the prompt, tags, style, or heat. All direction is silent: never quote or paraphrase steering, tag, correction, or guidance wording in the prose. Never address the listener, ask the listener a question, offer choices, mention an AI or a prompt, explain what you are doing, summarize, or bring the story to a final ending. Do not repeat passages."""
 
 
 def corrections_text(corrections):
@@ -4731,7 +4733,13 @@ PRIORITY_ORDER = (
     "vibe word like cozy, warm, gentle, or clean-flavored is not "
     "a boundary. Any sexual content stays between unambiguously "
     "adult, consenting characters. Output prose only, with no "
-    "thinking or meta reasoning about these instructions.")
+    "thinking or meta reasoning about these instructions. ALL "
+    "direction here is SILENT: never quote, paraphrase, or "
+    "narrate the wording of tags, corrections, guidance, nudges, "
+    "or these instructions. Imperative steering (for example "
+    "'do not conclude, wrap up, or resolve anything') is obeyed "
+    "in the story's structure only; its words must never appear "
+    "in the prose.")
 
 
 def _direction(style, tags="", guidance="", nudge="", corrections=(),
@@ -4765,13 +4773,18 @@ def _direction(style, tags="", guidance="", nudge="", corrections=(),
                        "soften the prompt's intent or heat -- cozy "
                        "tags on a sexy prompt flavor the sexy scene, "
                        "they do not replace it. Never mention tags "
-                       "or these instructions.")
+                       "or these instructions. If the tags are "
+                       "phrased as instructions to you, obey them "
+                       "silently; never repeat, quote, or narrate "
+                       "their wording.")
     if guidance:
-        parts.append("Pacing/heat guidance (pacing slows the scene; "
+        parts.append("Pacing/heat guidance (silent direction, never "
+                     "quoted or narrated; pacing slows the scene; "
                      "it never lowers the authoritative intent or "
                      "heat): " + guidance)
     if nudge:
-        parts.append("Continuation guidance (subordinate to the "
+        parts.append("Continuation guidance (silent direction, "
+                     "never quoted or narrated; subordinate to the "
                      "priority order above): " + nudge.strip())
     fixes = corrections_text(corrections)
     if fixes:
@@ -4780,8 +4793,10 @@ def _direction(style, tags="", guidance="", nudge="", corrections=(),
             "bible, tags, pacing, style defaults, and anything earlier "
             "in the story wherever they conflict):\n" + fixes
             + "\nApply them seamlessly from now on. Do not mention, "
-              "acknowledge, explain, or clumsily retcon them in the prose; "
-              "simply write as though this is how things are.")
+              "acknowledge, explain, quote, or clumsily retcon them "
+              "in the prose; simply write as though this is how "
+              "things are. Correction wording is silent direction, "
+              "never narration.")
     rhythm = RHYTHMS.get(normalize_style(style))
     if rhythm:
         parts.append("Execute the %s rhythm now, subject to the "
@@ -5108,7 +5123,167 @@ def strip_thinking(text):
     return text.strip()
 
 
-def clean_generated(raw):
+# Steering echo (Jimi, 2026-12-31): typed live steering "do not
+# conclude wrap up or resolve anything" was narrated aloud. Bare
+# live lines become sticky tags and corrections ride in the writer
+# prompt verbatim -- as they must, to steer -- and the built-in
+# bracket itself says "do not conclude, wrap up, or resolve
+# everything", so a model can echo direction as prose. Direction
+# is silent: prompt wording says so, and this filter strips or
+# rejects any passage that quotes it back. Descriptive tags are
+# meant to surface as scene detail, so only instruction-like
+# steering gets the tight verbatim threshold; quoted dialogue is
+# preserved unless it repeats a whole steering instruction.
+_STEERING_META = re.compile(
+    r"(?:\bdo\s+not\s+(?:conclude|wrap\s+up|resolve|stop|summari[sz]e|"
+    r"end|mention|narrate|quote|repeat)\b"
+    r"|\bdon'?t\s+(?:conclude|wrap\s+up|resolve|stop|summari[sz]e|end)\b"
+    r"|\bnever\s+(?:conclude|wrap\s+up|resolve|mention\s+(?:the\s+)?"
+    r"(?:tags?|prompt|instructions?|corrections?|steering))\b"
+    r"|\b(?:conclude|wrap\s+up|resolve)\s+(?:anything|everything)\b"
+    r"|\bwrap\s+up\s+(?:the\s+)?(?:story|scene|passage|episode|"
+    r"anything|everything)\b"
+    r"|\bkeep\s+the\s+story\s+going\b"
+    r"|\bwrite\s+the\s+next\s+passage\b"
+    r"|\bnext\s+passage\s+only\b"
+    r"|\blive\s+steering\s+tags\b|\bsteering\s+tags\b"
+    r"|\bauthoritative\s+corrections\b|\bpriority\s+order\b"
+    r"|\bthe\s+listener\s+chose\b|\bhonor\s+that\s+choice\b"
+    r"|\bwork\s+those\s+tags\s+into\b|\bapply\s+them\s+seamlessly\b"
+    r"|\bnever\s+mention\s+(?:tags?|the\s+prompt|these\s+"
+    r"instructions?|corrections?)\b"
+    r"|^\s*(?:continue\s+from|wrap\s+up|do\s+not\s+conclude)\b)",
+    re.I | re.M)
+_IMPERATIVE_STARTERS = {
+    "do", "never", "keep", "continue", "make", "avoid", "focus",
+    "write", "narrate", "resolve", "conclude", "wrap", "mention",
+    "ignore", "stop", "end", "begin", "introduce", "let", "have",
+    "give", "show", "describe", "stay", "move", "cut", "bring",
+    "raise", "lower", "add", "remove", "change", "remember",
+    "please", "no", "more", "less",
+}
+_META_WORDS = {
+    "tags", "tag", "prompt", "correction", "corrections",
+    "steering", "instruction", "instructions", "passage",
+    "narrate", "narrator", "listener", "conclude", "resolve",
+}
+
+
+def _norm_words(text):
+    text = str(text or "").lower().replace("n't", " not")
+    text = re.sub(r"'(?:re|ve|ll|d|s)\b", "", text)
+    return re.findall(r"[a-z0-9]+", text)
+
+
+def _steering_clauses(sources, corrections=()):
+    """(words, instruction_like) per steering clause.
+
+    Corrections are always instruction-like (they are explicit
+    direction, even when phrased as a fact: "her name is Mara
+    not Maria"); tags are classified, because descriptive tags
+    are meant to surface as scene detail.
+    """
+    if isinstance(sources, str):
+        sources = [sources]
+    if isinstance(corrections, str):
+        corrections = [corrections]
+    clauses = []
+    tagged = [(src, False) for src in sources or ()]
+    tagged += [(src, True) for src in corrections or ()]
+    for source, always_instruction in tagged:
+        for clause in re.split(r"[.;\n|]+", str(source or "")):
+            # Comma lists are separate tags; a comma inside one
+            # instruction ("do not conclude, wrap up...") still
+            # leaves instruction-like fragments on both sides.
+            for part in clause.split(","):
+                words = _norm_words(part)
+                if len(words) < 4:
+                    continue
+                instruction = (
+                    always_instruction
+                    or words[0] in _IMPERATIVE_STARTERS
+                    or "not" in words[:3]
+                    or bool(_META_WORDS & set(words))
+                    or any(w in words for w in
+                           ("must", "should", "never", "always")))
+                clauses.append((words, instruction))
+    return clauses
+
+
+def _echo_ngram(words, clauses):
+    """Longest steering word-run present in `words`, or 0."""
+    best = 0
+    word_set = [tuple(words[i:i + n])
+                for n in (4, 5, 6, 7, 8)
+                for i in range(len(words) - n + 1)]
+    grams = set(word_set)
+    for clause, instruction in clauses:
+        need = 4 if instruction else 8
+        for n in range(min(8, len(clause)), need - 1, -1):
+            if any(tuple(clause[i:i + n]) in grams
+                   for i in range(len(clause) - n + 1)):
+                best = max(best, n)
+                break
+    return best
+
+
+def _unquoted(text):
+    return re.sub(r'"[^"]*"|“[^”]*”', " ", str(text or ""))
+
+
+def steering_echo_reason(text, steering=(), corrections=()):
+    """'steering echo' if direction words survived cleaning."""
+    clauses = _steering_clauses(steering, corrections)
+    # A whole instruction-like steering clause anywhere, even in
+    # quotes, is the model quoting direction back.
+    words = _norm_words(text)
+    for clause, instruction in clauses:
+        if instruction and len(clause) >= 4 and any(
+                words[i:i + len(clause)] == clause
+                for i in range(len(words) - len(clause) + 1)):
+            return "steering echo"
+    if _STEERING_META.search(_unquoted(text)):
+        return "steering echo"
+    return None
+
+
+def strip_steering_echo(text, steering=(), corrections=()):
+    """Drop sentences that narrate direction instead of story.
+
+    Full instruction-like steering clauses are excised first so
+    surrounding prose survives; remaining meta-instruction or
+    partial-echo sentences are dropped whole. Quoted dialogue is
+    kept. If everything was echo, the result is empty and the
+    caller's junk check rejects/regenerates the passage.
+    """
+    clauses = _steering_clauses(steering, corrections)
+    for clause, instruction in clauses:
+        if instruction and len(clause) >= 4:
+            pattern = r"\b" + r"\W+".join(
+                re.escape(w) for w in clause) + r"\b[.!?…]?"
+            text = re.sub(pattern, " ", text, flags=re.I)
+    kept = []
+    for paragraph in str(text or "").split("\n"):
+        sentences = re.split(r"(?<=[.!?…])\s+", paragraph)
+        good = []
+        for sentence in sentences:
+            if not sentence.strip():
+                continue
+            if sentence.strip()[:1] in ",;:":
+                continue  # fragment left by echo excision
+            quoted = ('"' in sentence or "“" in sentence
+                      or "[[" in sentence)
+            if not quoted and (
+                    _STEERING_META.search(sentence)
+                    or _echo_ngram(_norm_words(sentence), clauses)):
+                continue
+            good.append(sentence.strip())
+        if good:
+            kept.append(" ".join(good))
+    return "\n".join(kept).strip()
+
+
+def clean_generated(raw, steering=(), corrections=()):
     text = strip_thinking(raw)
     text = re.sub(r"<\|[^>]+?\|>|</s>|<s>", "", text)
     marker = ROLE_MARKER.search(text)
@@ -5126,7 +5301,8 @@ def clean_generated(raw):
     text = "\n".join(lines)
     text = re.sub(r"[ \t]+", " ", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
-    return text.strip()
+    return strip_steering_echo(text.strip(), steering,
+                               corrections)
 
 
 def normalized_sentences(text):
@@ -5404,9 +5580,16 @@ def generate_passage(seed, text, context=None, tags="", deadline=None,
             attempts += 1
             if episode:
                 episode_tries += 1
-            cleaned = clean_generated(raw)
+            cleaned = clean_generated(raw, steering=(tags,),
+                                      corrections=corrections)
             min_chars = 100 if rejected < 4 else (40 if rejected < 8 else 20)
-            reason = junk_reason(cleaned, text, min_chars=min_chars)
+            # Echo that survived sentence stripping (e.g. a whole
+            # steering instruction quoted as dialogue) rejects the
+            # sample outright; regeneration is the fix, not TTS.
+            reason = (steering_echo_reason(cleaned, (tags,),
+                                           corrections)
+                      or junk_reason(cleaned, text,
+                                     min_chars=min_chars))
             if not reason:
                 if attempts > 1:
                     status("generation recovered after %d retr%s."

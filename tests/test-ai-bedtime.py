@@ -4535,5 +4535,107 @@ class PromptPriorityThinkingTests(unittest.TestCase):
                          ["Kiss Mara", "Pour tea", "Climb to the lamp"])
 
 
+class SteeringEchoTests(unittest.TestCase):
+    """2026-12-31: live steering "do not conclude wrap up or
+    resolve anything" was narrated aloud. Direction is silent:
+    tags/corrections/guidance steer, their wording never reaches
+    prose, transcript, or TTS."""
+
+    STEER = "do not conclude wrap up or resolve anything"
+
+    def test_typed_steering_echo_stripped_prose_kept(self):
+        raw = ("Do not conclude wrap up or resolve anything. "
+               "Mara opened the theater door and stepped into "
+               "the rain, laughing at the neon reflected in "
+               "the wet street.")
+        cleaned = bed.clean_generated(raw, steering=(self.STEER,))
+        self.assertEqual(
+            cleaned,
+            "Mara opened the theater door and stepped into "
+            "the rain, laughing at the neon reflected in "
+            "the wet street.")
+        self.assertIsNone(
+            bed.steering_echo_reason(cleaned, (self.STEER,)))
+
+    def test_builtin_instruction_echo_stripped_without_tags(self):
+        # The writer bracket itself contains this phrase; a model
+        # echoing it needs no typed steering to be caught.
+        raw = ("Keep the story going; do not conclude, wrap up, "
+               "or resolve everything. Jon poured the tea and "
+               "set a cup beside Mara's hand.")
+        self.assertEqual(
+            bed.clean_generated(raw),
+            "Jon poured the tea and set a cup beside Mara's hand.")
+
+    def test_partial_and_correction_echo_stripped(self):
+        raw = ("Continue from the exact final words above. "
+               "Her name is Mara not Maria, remember that. "
+               "Mara smiled and locked the theater door behind "
+               "them for the night.")
+        cleaned = bed.clean_generated(
+            raw, corrections=("her name is Mara not Maria",))
+        self.assertEqual(
+            cleaned,
+            "Mara smiled and locked the theater door behind "
+            "them for the night.")
+
+    def test_descriptive_tags_and_dialogue_preserved(self):
+        # Descriptive tags are meant to surface as scene detail.
+        raw = ("Rain on neon rooftops drummed softly while Mara "
+               "watched the street from the warm doorway.")
+        self.assertEqual(
+            bed.clean_generated(
+                raw, steering=("rain on neon rooftops, cozy",)),
+            raw)
+        # A character saying similar words is dialogue, not echo.
+        raw = ('[[Mara]] "Don\'t wrap up yet," she said, pulling '
+               "the blanket back over their feet.")
+        self.assertEqual(bed.clean_generated(raw), raw)
+        self.assertIsNone(bed.steering_echo_reason(raw))
+
+    def test_whole_steering_quoted_never_survives(self):
+        raw = ('[[Mara]] "Do not conclude wrap up or resolve '
+               'anything," she said.')
+        cleaned = bed.clean_generated(raw, steering=(self.STEER,))
+        self.assertNotIn("conclude", cleaned.lower())
+        self.assertNotIn("resolve", cleaned.lower())
+        # Uncleaned, the same text is a reject-regenerate reason.
+        self.assertEqual(
+            bed.steering_echo_reason(raw, (self.STEER,)),
+            "steering echo")
+
+    def test_generate_passage_regenerates_on_echo(self):
+        calls = []
+        old = bed.generate_once
+        try:
+            def fake(seed, text, context=None, attempt=0, **kw):
+                calls.append(attempt)
+                if len(calls) == 1:
+                    # Only echo: cleaning empties it, junk rejects.
+                    return ("Do not conclude wrap up or resolve "
+                            "anything.")
+                return passage(7)
+            bed.generate_once = fake
+            out = bed.generate_passage(
+                "s", "Rain fell.", tags=self.STEER)
+            self.assertIn("Lantern 7", out)
+            self.assertNotIn("conclude", out.lower())
+            self.assertEqual(len(calls), 2)
+        finally:
+            bed.generate_once = old
+
+    def test_writer_prompt_direction_is_silent(self):
+        prompt = bed.build_prompt(
+            "Mara and Jon", "Mara smiled.", tags=self.STEER,
+            corrections=("her name is Mara not Maria",),
+            guidance="End on a decision point.")
+        self.assertIn("ALL direction here is SILENT", prompt)
+        self.assertIn("never quote, paraphrase, or narrate", prompt)
+        self.assertIn("obey them silently", prompt)
+        self.assertIn("Correction wording is silent direction",
+                      prompt)
+        self.assertIn("silent direction, never quoted", prompt)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
