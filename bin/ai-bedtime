@@ -2812,6 +2812,11 @@ def chapter_title(story, number):
     No model call, so a chapter break never derails generation."""
     bible = story.bible
     candidates = []
+    # Chapter 1 has no bible/text yet: title from the seed itself,
+    # never the canned fallback (Jimi, 2026-12-30: always Warm Light).
+    seed = str(getattr(story, "seed", "") or "").strip()
+    if seed and seed != DEFAULT_SEED:
+        candidates.append(seed)
     for place in bible.get("places") or []:
         candidates.append(str(place))
     scene = str(bible.get("current_scene") or "")
@@ -2864,8 +2869,8 @@ def story_age_hours(state):
 # redefine are the listener's controls, never app guardrails.
 # State lives in story.state["adventure"] / ["characters"] /
 # ["dial_defs"] so it persists, resumes at a pending decision, and
-# forks with the story. Phone UI is a later phase; the writer pause
-# and live commands below are the whole CLI surface.
+# forks with the story. Phase 2a adds the phone choice screen on the
+# existing opt-in phone server (see phone control section).
 
 ADVENTURE_MODES = ("bedtime", "adventure", "drift")
 HEAT_LEVELS = ("clean", "flirty", "spicy", "extra", "filthy")
@@ -2960,6 +2965,9 @@ def adventure_state(story):
         adv.setdefault("choice_log", [])
         adv.setdefault("isolated", None)
         adv.setdefault("steering", "")
+        adv.setdefault("decision_seq", 0)
+        # None = default by mode (buzz in adventure, silent in drift).
+        adv.setdefault("phone_buzz", None)
         if not isinstance(adv.get("axes"), dict):
             adv["axes"] = {k: dict(v) for k, v in DEFAULT_AXES.items()}
         return adv
@@ -3237,27 +3245,40 @@ def generate_choices(story, context=None):
 
 
 def present_choices(story, choices, now=None):
-    """Store the pending decision so resume lands exactly here."""
+    """Store the pending decision so resume lands exactly here.
+
+    Each presentation gets a fresh decision_id: phone taps carry it
+    back, so a double-tap or a tap on a stale screen (after reroll,
+    undo, or a CLI pick) is rejected instead of steering twice."""
     with story.lock:
         adv = adventure_state(story)
+        adv["decision_seq"] = int(adv.get("decision_seq") or 0) + 1
+        presented = time.time() if now is None else now
         adv["pending"] = {
             "choices": choices,
-            "presented_at": time.time() if now is None else now,
+            "presented_at": presented,
             "offset": len(story.text),
+            "decision_id": "%d-%s" % (adv["decision_seq"], presented),
         }
         story.save_state()
         return adv["pending"]
 
 
-def pick_choice(story, selection, now=None):
+def pick_choice(story, selection, now=None, decision_id=None):
     """Apply a pick: number, 'r' reroll, 'u' undo, or free text
     (insert-your-own, honored literally). Returns (kind, entry) where
-    kind is picked/reroll/undo/none."""
+    kind is picked/reroll/undo/none/stale. When decision_id is given
+    (phone taps) it must match the pending decision, else the tap is
+    stale (double-tap, rerolled, undone, already picked) and nothing
+    changes."""
     text = " ".join(str(selection or "").split())
     with story.lock:
         adv = adventure_state(story)
         pending = adv.get("pending") or {}
         choices = pending.get("choices") or []
+        if decision_id is not None and \
+                str(decision_id) != str(pending.get("decision_id")):
+            return "stale", None
         if text.lower() == "r":
             adv["pending"] = None
             adv["rerolls"] = int(adv.get("rerolls") or 0) + 1
@@ -4762,7 +4783,8 @@ def fade_wav(data, allowed_seconds):
         frames = struct.pack("<%dh" % len(samples), *samples)
     out = io.BytesIO()
     with wave.open(out, "wb") as wav:
-        wav.setparams(params)
+        wav.setparams(params._replace(
+            nframes=len(frames) // max(1, channels * width)))
         wav.writeframes(frames)
     return out.getvalue(), True
 
@@ -4792,7 +4814,8 @@ def fade_out_wav(data, fade_seconds):
             samples[index] = int(samples[index] * gain)
     out = io.BytesIO()
     with wave.open(out, "wb") as wav:
-        wav.setparams(params)
+        wav.setparams(params._replace(
+            nframes=len(samples) // max(1, channels)))
         wav.writeframes(struct.pack("<%dh" % len(samples), *samples))
     return out.getvalue()
 
@@ -4943,7 +4966,8 @@ class AmbienceMixer:
                     samples[index] = int(max(-1.0, min(1.0, mixed)) * 32767)
         out = io.BytesIO()
         with wave.open(out, "wb") as wav:
-            wav.setparams(params)
+            wav.setparams(params._replace(
+                nframes=len(samples) // max(1, channels)))
             wav.writeframes(struct.pack("<%dh" % len(samples), *samples))
         return out.getvalue()
 
@@ -5747,8 +5771,15 @@ body{background:#0b0e1a;color:#dfe6ff;font-family:system-ui;margin:0;padding:20p
 h1{font-size:22px} button,select,input{font-size:18px;padding:14px;margin:6px 0;
 width:100%;border-radius:12px;border:1px solid #334;background:#171d33;color:#dfe6ff}
 .row{display:flex;gap:10px}.row button{flex:1} #s{opacity:.85;line-height:1.5}
-label{display:block;margin-top:16px;opacity:.8}</style></head><body>
+label{display:block;margin-top:16px;opacity:.8}
+.choice{min-height:76px;text-align:left;font-size:20px;line-height:1.35}
+.choice .tags{display:block;font-size:14px;color:#ff5fa2;margin-top:4px}
+.chip{width:auto;padding:12px 18px;border-radius:999px}
+.chip.on{background:#5b2a86;border-color:#ff5fa2}
+.dial label{margin-top:10px}.dial input{padding:0}
+button:disabled{opacity:.45}</style></head><body>
 <h1>MiTSUMi bedtime</h1><div id=s>loading…</div>
+<div id=adv></div>
 <div class=row><button onclick="c('pause')">Pause</button>
 <button onclick="c('resume')">Resume</button></div>
 <div class=row><button onclick="c('rewind',5)">Rewind 5 min</button>
@@ -5776,11 +5807,74 @@ label{display:block;margin-top:16px;opacity:.8}</style></head><body>
  onchange="c('voices',this.checked)"> Character voices</label>
 <script>
 const t=new URLSearchParams(location.search).get('t');
-async function c(a,v){await fetch('/api/control?t='+encodeURIComponent(t),
+let busy=false,lastDecision=null,advSig='';
+async function c(a,v){if(busy)return;busy=true;
+ document.querySelectorAll('#adv button').forEach(b=>b.disabled=true);
+ try{await fetch('/api/control?t='+encodeURIComponent(t),
  {method:'POST',headers:{'Content-Type':'application/json'},
-  body:JSON.stringify({action:a,value:v})});refresh()}
+  body:JSON.stringify({action:a,value:v})})}catch(e){}
+ busy=false;refresh()}
+function el(tag,text,cls){let e=document.createElement(tag);
+ if(text)e.textContent=text;if(cls)e.className=cls;return e}
+function renderAdv(a){if(!a)return;
+ let sig=JSON.stringify([a.mode,a.heat,a.buzz,a.decision_id,
+  a.choice_log_len,a.isolated,a.cast,
+  a.dials.map(d=>[d.name,d.value])]);
+ if(a.pending&&a.decision_id&&a.decision_id!==lastDecision){
+  if(lastDecision!==null&&a.mode==='adventure'&&a.buzz&&navigator.vibrate)
+   navigator.vibrate(200);
+  lastDecision=a.decision_id}
+ if(sig===advSig)return;advSig=sig;
+ let box=document.getElementById('adv');box.replaceChildren();
+ if(a.mode!=='bedtime'||a.pending){
+  box.appendChild(el('label','Adventure · '+a.mode+
+   (a.pending?' · choose':' · listening…')+
+   (a.drift_left!==null?' · auto-pick in '+a.drift_left+'s':'')));
+  a.choices.forEach((ch,i)=>{let b=el('button',(i+1)+'. '+ch.text,'choice');
+   if(ch.tags.length)b.appendChild(el('span',ch.tags.join(' · '),'tags'));
+   b.onclick=()=>c('pick',{decision_id:a.decision_id,index:i});
+   box.appendChild(b)});
+  if(a.pending){let inp=el('input');inp.id='own';
+   inp.placeholder='Insert your own…';box.appendChild(inp);
+   let go=el('button','Send my own');go.onclick=()=>{
+    if(inp.value.trim())c('insert',
+     {decision_id:a.decision_id,text:inp.value})};box.appendChild(go);
+   let row=el('div',null,'row');
+   let rr=el('button','Reroll choices');
+   rr.onclick=()=>c('reroll',{decision_id:a.decision_id});
+   let un=el('button','Undo last choice');un.disabled=!a.choice_log_len;
+   un.onclick=()=>c('undo',{choice_log_len:a.choice_log_len});
+   row.append(rr,un);box.appendChild(row)}}
+ let heat=el('div',null,'row');
+ let down=el('button','Heat −');down.onclick=()=>c('heat_step',-1);
+ let cur=el('button','Heat: '+a.heat);cur.disabled=true;
+ let up=el('button','Heat +');up.onclick=()=>c('heat_step',1);
+ heat.append(down,cur,up);box.appendChild(heat);
+ let modes=el('div',null,'row');
+ ['bedtime','adventure','drift'].forEach(m=>{
+  let b=el('button',m+(a.mode===m?' ●':''));b.className='chip'+
+   (a.mode===m?' on':'');b.onclick=()=>c('adventure_mode',m);
+  modes.appendChild(b)});
+ let bz=el('button','Buzz '+(a.buzz?'on':'off'),'chip'+(a.buzz?' on':''));
+ bz.onclick=()=>c('phone_buzz',!a.buzz);modes.appendChild(bz);
+ box.appendChild(modes);
+ if(a.cast.length){box.appendChild(el('label','Isolate character'));
+  let chips=el('div');
+  a.cast.forEach(name=>{let b=el('button',name,'chip'+
+    (a.isolated===name?' on':''));
+   b.onclick=()=>c('isolate',{name:a.isolated===name?'':name});
+   chips.appendChild(b)});box.appendChild(chips)}
+ if(a.isolated&&a.dials.length){
+  box.appendChild(el('label',a.isolated+' dials'));
+  a.dials.forEach(d=>{let wrap=el('div',null,'dial');
+   let lab=el('label',d.name+': '+d.word+' ('+(d.value>0?'+':'')+
+    d.value+') · '+d.low+' ↔ '+d.high);wrap.appendChild(lab);
+   let s=el('input');s.type='range';s.min=-5;s.max=5;s.step=1;
+   s.value=d.value;s.onchange=()=>c('dial',
+    {name:a.isolated,dial:d.name,value:Number(s.value)});
+   wrap.appendChild(s);box.appendChild(wrap)})}}
 async function refresh(){try{let r=await fetch('/api/status?t='+encodeURIComponent(t));
- let d=await r.json();
+ let d=await r.json();renderAdv(d.adventure);
  document.getElementById('s').textContent=(d.paused?'Paused · ':'')+
   d.minutes_left+' min left · '+d.style+' · '+d.narrator+' · ambience '+d.ambience+
   (d.tags?' · tags: '+d.tags:'');
@@ -5802,7 +5896,7 @@ async function refresh(){try{let r=await fetch('/api/status?t='+encodeURICompone
   b.textContent=(i+1)+'. '+v+'  ✕';b.onclick=()=>c('unfix',String(i+1));
   f.appendChild(b)});
  }catch(e){document.getElementById('s').textContent='story ended or unreachable'}}
-refresh();setInterval(refresh,4000);
+refresh();setInterval(refresh,1500);
 </script></body></html>"""
 
 
@@ -5816,6 +5910,87 @@ def lan_ip():
             sock.close()
     except OSError:
         return "127.0.0.1"
+
+
+def phone_buzz_enabled(story):
+    """Buzz at decision points: listener toggle, else adventure-only."""
+    adv = adventure_state(story)
+    if adv.get("phone_buzz") is not None:
+        return bool(adv["phone_buzz"])
+    return adv["mode"] == "adventure"
+
+
+def phone_adventure_status(story, now=None):
+    """Adventure/isolate slice of phone status (phase 2a).
+
+    Pure read: polling this never picks, rerolls, or advances the
+    story. A disconnected phone simply stops polling; the writer
+    gate keeps waiting at the decision (drift auto-pick aside)."""
+    now = time.time() if now is None else now
+    with story.lock:
+        adv = adventure_state(story)
+        pending = adv.get("pending") or {}
+        choices = []
+        for choice in pending.get("choices") or []:
+            if isinstance(choice, dict):
+                choices.append({
+                    "text": str(choice.get("text", "")),
+                    "tags": [str(t) for t in choice.get("tags") or []],
+                })
+        cast, seen = [], set()
+        sheets = story.state.get("characters")
+        names = list(sheets) if isinstance(sheets, dict) else []
+        for name in names + story.character_names():
+            name = " ".join(str(name or "").split())[:60]
+            if name and name.lower() not in seen:
+                seen.add(name.lower())
+                cast.append(name)
+        isolated = adv.get("isolated")
+        dials = []
+        if isolated:
+            for dial, definition in sorted(dial_definitions(story).items()):
+                value = dial_value(story, isolated, dial)
+                dials.append({
+                    "name": dial,
+                    "low": definition.get("low", "low"),
+                    "high": definition.get("high", "high"),
+                    "meaning": definition.get("meaning", ""),
+                    "category": definition.get("category", ""),
+                    "value": value,
+                    "word": dial_word(story, dial, value),
+                })
+        drift_left = None
+        if adv["mode"] == "drift" and pending and adv["drift_timeout"]:
+            drift_left = max(0, round(
+                adv["drift_timeout"] -
+                (now - float(pending.get("presented_at") or now))))
+        return {
+            "mode": adv["mode"],
+            "heat": adv["heat"],
+            "heat_levels": list(HEAT_LEVELS),
+            "buzz": phone_buzz_enabled(story),
+            "pending": bool(pending),
+            "decision_id": pending.get("decision_id"),
+            "choices": choices,
+            "choice_log_len": len(adv.get("choice_log") or []),
+            "drift_timeout": adv["drift_timeout"],
+            "drift_left": drift_left,
+            "isolated": isolated,
+            "cast": cast,
+            "dials": dials,
+        }
+
+
+def _phone_pick(story, selection, value):
+    """Phone pick/insert/reroll with stale-tap rejection."""
+    value = value if isinstance(value, dict) else {}
+    kind, _entry = pick_choice(
+        story, selection, decision_id=value.get("decision_id"))
+    if kind == "stale":
+        raise ValueError("stale choice screen; refreshed")
+    if kind == "none":
+        raise ValueError("that choice is no longer available")
+    return kind
 
 
 def apply_phone_control(story, controls, action, value):
@@ -5862,9 +6037,64 @@ def apply_phone_control(story, controls, action, value):
                                       str(value["voice"]))
         else:
             raise ValueError("character_voice needs name and voice")
+    elif action == "pick":
+        index = value.get("index") if isinstance(value, dict) else None
+        if not isinstance(index, int) or isinstance(index, bool):
+            raise ValueError("pick needs a choice index")
+        _phone_pick(story, str(index + 1), value)
+    elif action == "insert":
+        text = str((value or {}).get("text") or "").strip()[:500] \
+            if isinstance(value, dict) else ""
+        if not text:
+            raise ValueError("insert-your-own is empty")
+        _phone_pick(story, text, value)
+    elif action == "reroll":
+        _phone_pick(story, "r", value)
+    elif action == "undo":
+        # Guard by log length so a double-tap cannot undo twice.
+        expected = value.get("choice_log_len") \
+            if isinstance(value, dict) else None
+        with story.lock:
+            log = adventure_state(story).get("choice_log") or []
+            if expected is not None and int(expected) != len(log):
+                raise ValueError("stale undo; refreshed")
+            if not log:
+                raise ValueError("nothing to undo")
+            undo_last_choice(story)
+    elif action == "isolate":
+        name = str((value or {}).get("name") or "") \
+            if isinstance(value, dict) else str(value or "")
+        if name:
+            isolate_character(story, name)
+        else:
+            release_character(story)
+    elif action == "dial":
+        if not isinstance(value, dict) or not value.get("name") \
+                or not value.get("dial"):
+            raise ValueError("dial needs name, dial, value")
+        # A slider position is an exact instruction: slam to it.
+        set_dial(story, str(value["name"]), str(value["dial"]),
+                 int(value.get("value", 0)), slam=True)
+    elif action == "heat":
+        set_heat(story, str(value or ""))
+    elif action == "heat_step":
+        with story.lock:
+            current = HEAT_LEVELS.index(adventure_state(story)["heat"])
+            step = 1 if int(value or 0) > 0 else -1
+            set_heat(story, HEAT_LEVELS[
+                max(0, min(len(HEAT_LEVELS) - 1, current + step))])
+    elif action == "adventure_mode":
+        set_mode(story, str(value or "bedtime"))
+    elif action == "phone_buzz":
+        with story.lock:
+            adventure_state(story)["phone_buzz"] = bool(value)
+            story.save_state()
     else:
         raise ValueError("unknown action")
-    controls.remember()
+    if action not in ("pick", "insert", "reroll", "undo", "isolate",
+                      "dial", "heat", "heat_step", "adventure_mode",
+                      "phone_buzz"):
+        controls.remember()
     return phone_status(story, controls)
 
 
@@ -5885,6 +6115,7 @@ def phone_status(story, controls):
     data["voice_options"] = [blend for _name, blend in blends] + \
         all_voices
     data["chapters"] = story.chapters()
+    data["adventure"] = phone_adventure_status(story)
     return data
 
 
@@ -7967,7 +8198,11 @@ def parse_args(argv=None):
                                  "filthy"],
                         help="heat preset (user control, changeable "
                              "live with /heat)")
-    parser.add_argument("--seed", help="story seed for a new story")
+    parser.add_argument("--seed", help="story seed for a new story; "
+                        "quickfire/FORMAT SPEC ##FIELD## sections work "
+                        "inline (##TITLE## ##CAST## ##TAGS## ...)")
+    parser.add_argument("--seed-file", help="read the seed from a file "
+                        "(full multi-line FORMAT SPEC v2 paste)")
     parser.add_argument("--tags", help="steering tags to start with; while "
                         "narrating, type new tags + Enter anytime")
     parser.add_argument("--custom-prompt", metavar="TEXT",
@@ -8024,8 +8259,12 @@ def parse_args(argv=None):
     parser.add_argument("--phone-port", type=int, default=8765)
     parser.add_argument("--speed", type=float,
                         help="narration speed (remembered); default 0.92")
-    parser.add_argument("--any-model", action="store_true",
-                        help="use Kobold's current model instead of requiring Rocinante")
+    parser.add_argument("--any-model", action="store_true", default=True,
+                        help="use Kobold's current model (default; Jimi "
+                             "2026-12-30: always any model)")
+    parser.add_argument("--strict-model", action="store_true",
+                        help="require Rocinante-12B specifically; refuse "
+                             "any other loaded model")
     parser.add_argument("--player", help="audio player command override")
     parser.add_argument("--check", action="store_true",
                         help="report services/player/story; change nothing")
@@ -8086,7 +8325,7 @@ def main(argv=None):
     if not (0.5 <= args.speed <= 1.5):
         raise BedtimeError("--speed must be between 0.5 and 1.5.")
 
-    model, context = require_kobold(args.any_model)
+    model, context = require_kobold(not args.strict_model)
     if args.dry_run:
         print(parse_speakers(generate_passage(
             args.seed or DEFAULT_SEED, "", context, tags=args.tags or "",
@@ -8118,9 +8357,37 @@ def main(argv=None):
                 resumed = True
     if story is None:
         seed = args.seed
+        if args.seed_file:
+            try:
+                seed = Path(args.seed_file).expanduser().read_text(
+                    encoding="utf-8")
+            except OSError as exc:
+                raise BedtimeError("Cannot read --seed-file: %s" % exc)
         if seed is None and sys.stdin.isatty():
             seed = input("Story seed [rainy neon Vegas]: ").strip() or DEFAULT_SEED
-        story = new_story(seed or DEFAULT_SEED, model)
+        # Quickfire / FORMAT SPEC v2 sections in the seed, any mode
+        # (bedtime/adventure/drift): ##TITLE## ##CAST## ##SETTING##
+        # ##TAGS## ##BEATS## ... all apply, not just a bare idea.
+        idea, quick = parse_quickfire(seed or "")
+        if quick:
+            print("Spec sections picked up: %s" % ", ".join(sorted(quick)))
+            seed = _spec_seed(idea, quick) or DEFAULT_SEED
+            if quick.get("tags") and args.tags is None:
+                args.tags = quick["tags"]
+            spec_custom = _spec_custom(quick)
+            combined = " ".join(p for p in (
+                quick.get("custom_prompt", ""), spec_custom) if p).strip()
+            if combined and args.custom_prompt is None:
+                args.custom_prompt = combined
+            if quick.get("style") and not args.style:
+                args.style = normalize_style(quick["style"])
+            if quick.get("minutes") and args.minutes is None:
+                try:
+                    args.minutes = float(quick["minutes"])
+                except ValueError:
+                    pass
+        story = new_story(seed or DEFAULT_SEED, model,
+                          style=args.style or DEFAULT_STYLE)
 
     minutes = args.minutes
     if minutes is None:

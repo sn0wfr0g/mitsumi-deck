@@ -3291,5 +3291,192 @@ class AdventureTests(unittest.TestCase):
             self.assertIn("decision point", guidance)
 
 
+class PhoneAdventureTests(unittest.TestCase):
+    """Phase 2a: phone choice screen on the existing phone server."""
+
+    def make_story(self, td):
+        story = bed.Story(Path(td) / "s",
+                          {"seed": "seed", "spoken_chars": 0}, "")
+        story.dir.mkdir(parents=True)
+        story.story_path.touch()
+        story.save_state()
+        return story
+
+    def pending_story(self, td):
+        story = self.make_story(td)
+        bed.set_mode(story, "adventure")
+        bed.present_choices(story, bed.parse_choices(
+            "1. Go left [safe · cozy]\n2. Go right [bold]\n"
+            "3. Stay [her move]\n", 3), now=1000)
+        return story
+
+    def test_status_payload_choices_cast_dials_heat_buzz(self):
+        with tempfile.TemporaryDirectory() as td:
+            story = self.pending_story(td)
+            bed.isolate_character(story, "Mara")
+            bed.define_dial(story, "mischief", low="prim", high="feral",
+                            default=1, meaning="chaos appetite")
+            bed.set_dial(story, "Mara", "alignment", -5, slam=True)
+            data = bed.phone_adventure_status(story, now=1001)
+            self.assertEqual(data["mode"], "adventure")
+            self.assertTrue(data["pending"])
+            self.assertTrue(data["decision_id"])
+            self.assertEqual(data["choices"][0]["tags"], ["safe", "cozy"])
+            self.assertIn("Mara", data["cast"])
+            self.assertEqual(data["isolated"], "Mara")
+            dials = {d["name"]: d for d in data["dials"]}
+            self.assertEqual(dials["alignment"]["word"], "wicked")
+            self.assertEqual(dials["mischief"]["high"], "feral")
+            self.assertTrue(data["buzz"])  # adventure default on
+            bed.set_mode(story, "drift")
+            self.assertFalse(bed.phone_adventure_status(story)["buzz"])
+            controls = bed.Controls(60)
+            out = bed.apply_phone_control(story, controls,
+                                          "phone_buzz", True)
+            self.assertTrue(out["adventure"]["buzz"])
+
+    def test_phone_pick_insert_reroll_and_double_tap_stale(self):
+        with tempfile.TemporaryDirectory() as td:
+            story = self.pending_story(td)
+            controls = bed.Controls(60)
+            did = bed.phone_adventure_status(story)["decision_id"]
+            out = bed.apply_phone_control(
+                story, controls, "pick",
+                {"decision_id": did, "index": 1})
+            self.assertFalse(out["adventure"]["pending"])
+            self.assertEqual(out["adventure"]["choice_log_len"], 1)
+            # Double-tap on the same screen: stale, no second steering.
+            with self.assertRaises(ValueError):
+                bed.apply_phone_control(
+                    story, controls, "pick",
+                    {"decision_id": did, "index": 0})
+            self.assertEqual(
+                len(bed.adventure_state(story)["choice_log"]), 1)
+            # Insert-your-own, then reroll with a fresh decision.
+            bed.present_choices(story, bed.fallback_choices(), now=1002)
+            did = bed.phone_adventure_status(story)["decision_id"]
+            bed.apply_phone_control(
+                story, controls, "insert",
+                {"decision_id": did, "text": "climb the fire escape"})
+            log = bed.adventure_state(story)["choice_log"]
+            self.assertEqual(log[-1]["source"], "inserted")
+            bed.present_choices(story, bed.fallback_choices(), now=1003)
+            did = bed.phone_adventure_status(story)["decision_id"]
+            bed.apply_phone_control(story, controls, "reroll",
+                                    {"decision_id": did})
+            self.assertIsNone(bed.adventure_state(story)["pending"])
+            with self.assertRaises(ValueError):  # stale after reroll
+                bed.apply_phone_control(
+                    story, controls, "pick",
+                    {"decision_id": did, "index": 0})
+
+    def test_phone_undo_guard_isolate_dial_heat_mode(self):
+        with tempfile.TemporaryDirectory() as td:
+            story = self.pending_story(td)
+            controls = bed.Controls(60)
+            did = bed.phone_adventure_status(story)["decision_id"]
+            bed.apply_phone_control(story, controls, "pick",
+                                    {"decision_id": did, "index": 0})
+            with self.assertRaises(ValueError):  # stale log length
+                bed.apply_phone_control(story, controls, "undo",
+                                        {"choice_log_len": 99})
+            bed.apply_phone_control(story, controls, "undo",
+                                    {"choice_log_len": 1})
+            self.assertEqual(
+                bed.adventure_state(story)["choice_log"], [])
+            with self.assertRaises(ValueError):  # double undo
+                bed.apply_phone_control(story, controls, "undo",
+                                        {"choice_log_len": 1})
+            bed.apply_phone_control(story, controls, "isolate",
+                                    {"name": "Mara"})
+            self.assertEqual(bed.adventure_state(story)["isolated"],
+                             "Mara")
+            out = bed.apply_phone_control(
+                story, controls, "dial",
+                {"name": "Mara", "dial": "boldness", "value": 4})
+            dials = {d["name"]: d for d in out["adventure"]["dials"]}
+            self.assertEqual(dials["boldness"]["value"], 4)  # slider slam
+            self.assertEqual(dials["boldness"]["word"], "brazen")
+            bed.apply_phone_control(story, controls, "isolate",
+                                    {"name": ""})
+            self.assertIsNone(bed.adventure_state(story)["isolated"])
+            bed.apply_phone_control(story, controls, "heat_step", 1)
+            self.assertEqual(bed.adventure_state(story)["heat"], "flirty")
+            bed.apply_phone_control(story, controls, "heat", "filthy")
+            bed.apply_phone_control(story, controls, "heat_step", 1)
+            self.assertEqual(bed.adventure_state(story)["heat"], "filthy")
+            bed.apply_phone_control(story, controls, "heat_step", -1)
+            self.assertEqual(bed.adventure_state(story)["heat"], "extra")
+            bed.apply_phone_control(story, controls, "adventure_mode",
+                                    "drift")
+            self.assertEqual(bed.adventure_state(story)["mode"], "drift")
+
+    def test_disconnect_pauses_and_drift_still_auto_picks(self):
+        with tempfile.TemporaryDirectory() as td:
+            story = self.pending_story(td)
+            # No phone polling at all: writer gate waits, never picks.
+            stop = bed.threading.Event()
+            self.assertTrue(bed._adventure_writer_gate(story, None, stop))
+            self.assertEqual(
+                bed.adventure_state(story)["choice_log"], [])
+            # Status polls are pure reads.
+            for _ in range(3):
+                bed.phone_adventure_status(story)
+            self.assertIsNotNone(bed.adventure_state(story)["pending"])
+            # Drift timeout is the only auto-pick path.
+            bed.set_mode(story, "drift")
+            adv = bed.adventure_state(story)
+            adv["pending"]["presented_at"] = 0
+            adv["drift_timeout"] = 1
+            story.save_state()
+            self.assertFalse(bed._adventure_writer_gate(story, None, stop))
+            self.assertEqual(
+                len(bed.adventure_state(story)["choice_log"]), 1)
+
+    def test_phone_http_choice_flow_and_html(self):
+        import urllib.request
+        with tempfile.TemporaryDirectory() as td:
+            story = self.pending_story(td)
+            controls = bed.Controls(60)
+            server, url = bed.start_phone_server(
+                story, controls, port=0, bind="127.0.0.1")
+            try:
+                base, token = url.split("/?t=")
+                html = urllib.request.urlopen(
+                    base + "/?t=" + token, timeout=5).read().decode()
+                for needle in ("navigator.vibrate", "Insert your own",
+                               "Reroll choices", "Heat", "Isolate",
+                               "decision_id"):
+                    self.assertIn(needle, html)
+                status = json.loads(urllib.request.urlopen(
+                    base + "/api/status?t=" + token, timeout=5).read())
+                did = status["adventure"]["decision_id"]
+                self.assertEqual(len(status["adventure"]["choices"]), 3)
+                req = urllib.request.Request(
+                    base + "/api/control?t=" + token, method="POST",
+                    data=json.dumps({
+                        "action": "pick",
+                        "value": {"decision_id": did, "index": 2},
+                    }).encode(),
+                    headers={"Content-Type": "application/json"})
+                out = json.loads(
+                    urllib.request.urlopen(req, timeout=5).read())
+                self.assertFalse(out["adventure"]["pending"])
+                # Replay of the same tap over HTTP is a clean 400.
+                req = urllib.request.Request(
+                    base + "/api/control?t=" + token, method="POST",
+                    data=json.dumps({
+                        "action": "pick",
+                        "value": {"decision_id": did, "index": 2},
+                    }).encode(),
+                    headers={"Content-Type": "application/json"})
+                with self.assertRaises(Exception) as caught:
+                    urllib.request.urlopen(req, timeout=5)
+                self.assertEqual(caught.exception.code, 400)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1,0 +1,501 @@
+#!/usr/bin/env python3
+# ai-tags - MiTSUMi tag library: personalized, definable tags.
+#
+# A tag is name + meaning line (the text the model actually uses) +
+# category + aliases + default weight. Tags are first-class: saved,
+# searchable, reusable across stories/characters. Presets bundle
+# tags+weights+dials+heat+voice preference into one-tap builds.
+#
+# Personal content rule: this code ships NO tags. Jimi's tags live in
+# ~/ai/tags/ on selekta (one JSON per tag) and are read at runtime
+# only; they are never committed anywhere.
+#
+#   ai-tags list [--category C] [filter]
+#   ai-tags show NAME
+#   ai-tags add NAME --meaning TEXT [--category C] [--alias A]...
+#               [--weight W] [--negative] [--lock] [--force]
+#   ai-tags edit NAME [--meaning TEXT] [--category C] [--weight W]
+#               [--negative|--positive] [--lock|--unlock]
+#   ai-tags delete NAME            (to trash, recoverable)
+#   ai-tags search FILTER          (type-to-filter over name/alias/meaning)
+#   ai-tags resolve "tag1, tag2"   (##TAGS## resolution)
+#   ai-tags preset list|show NAME|save NAME --tags "a,b" [--heat H]
+#               [--voice V] [--dial name=value]...|delete NAME
+#   ai-tags export FILE / import FILE [--on-conflict keep|rename|replace]
+#
+# Roots: --root DIR > $AI_TAGS_ROOT > ~/ai/tags
+#        presets under <root>/presets/, trash under <root>/.trash/
+import argparse, difflib, json, os, re, shutil, sys, time
+
+CATEGORIES = ("look", "outfit", "personality", "kink", "setting",
+              "mood", "relationship", "other")
+HEATS = ("clean", "flirty", "spicy", "extra", "filthy")
+
+
+class TagError(Exception):
+    pass
+
+
+def slug(name):
+    s = re.sub(r"[^a-z0-9]+", "-", str(name or "").strip().lower())
+    return s.strip("-") or "tag"
+
+
+def root_dir(value=None):
+    return os.path.expanduser(
+        value or os.environ.get("AI_TAGS_ROOT") or "~/ai/tags")
+
+
+def _load_json(path):
+    with open(path, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def _save_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2, ensure_ascii=False)
+        fh.write("\n")
+    os.replace(tmp, path)
+
+
+class TagLibrary:
+    def __init__(self, root=None):
+        self.root = root_dir(root)
+        self.presets_dir = os.path.join(self.root, "presets")
+        self.trash_dir = os.path.join(self.root, ".trash")
+
+    # -- tags ------------------------------------------------------
+    def _tag_path(self, name):
+        return os.path.join(self.root, slug(name) + ".json")
+
+    def tags(self):
+        out = []
+        if not os.path.isdir(self.root):
+            return out
+        for fn in sorted(os.listdir(self.root)):
+            if not fn.endswith(".json"):
+                continue
+            path = os.path.join(self.root, fn)
+            if not os.path.isfile(path):
+                continue
+            try:
+                data = _load_json(path)
+            except Exception as exc:
+                out.append({"name": fn[:-5], "_corrupt": str(exc),
+                            "_path": path})
+                continue
+            if isinstance(data, dict) and data.get("name"):
+                data.setdefault("category", "other")
+                data.setdefault("aliases", [])
+                data.setdefault("weight", 1.0)
+                data.setdefault("negative", False)
+                data.setdefault("locked", False)
+                data["_path"] = path
+                out.append(data)
+        return out
+
+    def find(self, name):
+        want = str(name or "").strip().lower()
+        for tag in self.tags():
+            names = [tag.get("name", "")] + list(tag.get("aliases") or [])
+            if want in [str(n).strip().lower() for n in names]:
+                return tag
+        return None
+
+    def search(self, query, category=None):
+        q = str(query or "").strip().lower()
+        out = []
+        for tag in self.tags():
+            if category and tag.get("category") != category:
+                continue
+            if not q:
+                out.append(tag)
+                continue
+            hay = " ".join([str(tag.get("name", "")),
+                            str(tag.get("meaning", "")),
+                            " ".join(tag.get("aliases") or [])]).lower()
+            if q in hay:
+                out.append(tag)
+        return out
+
+    def near_duplicates(self, name, meaning=""):
+        """Existing tags close enough to warn about on save."""
+        names = {}
+        for tag in self.tags():
+            names[str(tag.get("name", "")).lower()] = tag
+            for alias in tag.get("aliases") or []:
+                names[str(alias).lower()] = tag
+        hits = []
+        for candidate in difflib.get_close_matches(
+                str(name).lower(), list(names), n=5, cutoff=0.75):
+            hits.append(names[candidate])
+        if meaning:
+            for tag in self.tags():
+                other = str(tag.get("meaning", ""))
+                if other and difflib.SequenceMatcher(
+                        None, meaning.lower(), other.lower()).ratio() > 0.85 \
+                        and tag not in hits:
+                    hits.append(tag)
+        return hits
+
+    def add(self, name, meaning, category="other", aliases=None,
+            weight=1.0, negative=False, locked=False, force=False):
+        name = " ".join(str(name or "").split()).strip()
+        if not name:
+            raise TagError("tag needs a name")
+        if category not in CATEGORIES:
+            raise TagError("category must be one of: %s"
+                           % ", ".join(CATEGORIES))
+        existing = self.find(name)
+        if existing and not force:
+            raise TagError("tag %r already exists (use edit, or --force "
+                           "to overwrite)" % existing["name"])
+        warnings = [] if force else [
+            t["name"] for t in self.near_duplicates(name, meaning)
+            if t["name"].lower() != name.lower()]
+        tag = {"name": name, "meaning": str(meaning or "").strip(),
+               "category": category,
+               "aliases": [str(a).strip() for a in (aliases or [])
+                           if str(a).strip()],
+               "weight": float(weight), "negative": bool(negative),
+               "locked": bool(locked),
+               "created": int(time.time()), "uses": 0, "last_used": None}
+        _save_json(self._tag_path(name), tag)
+        return tag, warnings
+
+    def edit(self, name, **changes):
+        tag = self.find(name)
+        if not tag:
+            raise TagError("no tag %r" % name)
+        if tag.get("_corrupt"):
+            raise TagError("tag %r is corrupt: %s" % (name, tag["_corrupt"]))
+        for key in ("meaning", "category", "weight", "negative", "locked",
+                    "aliases"):
+            if key in changes and changes[key] is not None:
+                tag[key] = changes[key]
+        if tag["category"] not in CATEGORIES:
+            raise TagError("category must be one of: %s"
+                           % ", ".join(CATEGORIES))
+        tag.pop("_path", None)
+        _save_json(self._tag_path(tag["name"]), tag)
+        return tag
+
+    def delete(self, name):
+        tag = self.find(name)
+        if not tag:
+            raise TagError("no tag %r" % name)
+        os.makedirs(self.trash_dir, exist_ok=True)
+        dest = os.path.join(
+            self.trash_dir,
+            "%s.%d.json" % (slug(tag["name"]), int(time.time())))
+        shutil.move(tag["_path"], dest)
+        return dest
+
+    def touch(self, name):
+        tag = self.find(name)
+        if tag and not tag.get("_corrupt"):
+            tag["uses"] = int(tag.get("uses") or 0) + 1
+            tag["last_used"] = int(time.time())
+            tag.pop("_path", None)
+            _save_json(self._tag_path(tag["name"]), tag)
+
+    # -- resolution (##TAGS##) --------------------------------------
+    def resolve(self, text):
+        """'name, alias, unknown' -> (resolved, unknown).
+
+        resolved: [{name, meaning, weight, negative, locked}]
+        unknown: [names] passed through as plain text, offer to save.
+        """
+        resolved, unknown = [], []
+        for part in re.split(r"[,;\n]+", str(text or "")):
+            part = part.strip()
+            if not part:
+                continue
+            weight = None
+            match = re.match(r"^(.+?)\s*[x*]\s*([0-9.]+)$", part)
+            if match:
+                part, weight = match.group(1).strip(), float(match.group(2))
+            tag = self.find(part)
+            if tag and not tag.get("_corrupt"):
+                resolved.append({
+                    "name": tag["name"],
+                    "meaning": tag.get("meaning", ""),
+                    "weight": weight if weight is not None
+                    else float(tag.get("weight", 1.0)),
+                    "negative": bool(tag.get("negative")),
+                    "locked": bool(tag.get("locked"))})
+            else:
+                unknown.append(part)
+        return resolved, unknown
+
+    def resolve_text(self, text):
+        """Model-facing lines: meaning (or name), negatives separated."""
+        resolved, unknown = self.resolve(text)
+        lines, avoid = [], []
+        for item in resolved:
+            line = item["meaning"] or item["name"]
+            if item["weight"] != 1.0:
+                line += " (weight %s)" % item["weight"]
+            (avoid if item["negative"] else lines).append(line)
+        lines.extend(unknown)  # pass through as plain text
+        return lines, avoid, unknown
+
+    # -- presets -----------------------------------------------------
+    def _preset_path(self, name):
+        return os.path.join(self.presets_dir, slug(name) + ".json")
+
+    def presets(self):
+        out = []
+        if not os.path.isdir(self.presets_dir):
+            return out
+        for fn in sorted(os.listdir(self.presets_dir)):
+            if fn.endswith(".json"):
+                try:
+                    data = _load_json(os.path.join(self.presets_dir, fn))
+                except Exception:
+                    continue
+                if isinstance(data, dict) and data.get("name"):
+                    out.append(data)
+        return out
+
+    def find_preset(self, name):
+        want = str(name or "").strip().lower()
+        for preset in self.presets():
+            if str(preset["name"]).lower() == want:
+                return preset
+        return None
+
+    def save_preset(self, name, tags, heat=None, voice=None, dials=None,
+                    force=False):
+        name = " ".join(str(name or "").split()).strip()
+        if not name:
+            raise TagError("preset needs a name")
+        if heat is not None and heat not in HEATS:
+            raise TagError("heat must be one of: %s" % ", ".join(HEATS))
+        if self.find_preset(name) and not force:
+            raise TagError("preset %r already exists (--force to "
+                           "overwrite)" % name)
+        entries = []
+        for part in re.split(r"[,;\n]+", str(tags or "")):
+            part = part.strip()
+            if not part:
+                continue
+            weight = None
+            match = re.match(r"^(.+?)\s*[x*]\s*([0-9.]+)$", part)
+            if match:
+                part, weight = match.group(1).strip(), float(match.group(2))
+            entries.append({"tag": part, "weight": weight})
+        preset = {"name": name, "tags": entries, "heat": heat,
+                  "voice": voice, "dials": dict(dials or {}),
+                  "created": int(time.time())}
+        _save_json(self._preset_path(name), preset)
+        return preset
+
+    def delete_preset(self, name):
+        preset = self.find_preset(name)
+        if not preset:
+            raise TagError("no preset %r" % name)
+        os.makedirs(self.trash_dir, exist_ok=True)
+        dest = os.path.join(self.trash_dir, "preset-%s.%d.json"
+                            % (slug(name), int(time.time())))
+        shutil.move(self._preset_path(name), dest)
+        return dest
+
+    def apply_preset(self, name):
+        """Preset -> resolved tags + settings, unknown tags flagged."""
+        preset = self.find_preset(name)
+        if not preset:
+            raise TagError("no preset %r" % name)
+        text = ", ".join(
+            e["tag"] + ("" if e.get("weight") is None
+                        else " x%s" % e["weight"])
+            for e in preset.get("tags") or [])
+        resolved, unknown = self.resolve(text)
+        return {"preset": preset["name"], "tags": resolved,
+                "unknown": unknown, "heat": preset.get("heat"),
+                "voice": preset.get("voice"),
+                "dials": preset.get("dials") or {}}
+
+    # -- export / import ---------------------------------------------
+    def export_bundle(self, path):
+        bundle = {"format": "ai-tags/1",
+                  "tags": [{k: v for k, v in t.items()
+                            if not k.startswith("_")}
+                           for t in self.tags() if not t.get("_corrupt")],
+                  "presets": self.presets()}
+        _save_json(os.path.expanduser(path), bundle)
+        return len(bundle["tags"]), len(bundle["presets"])
+
+    def import_bundle(self, path, on_conflict="keep", ask=None):
+        data = _load_json(os.path.expanduser(path))
+        if not isinstance(data, dict) or data.get("format") != "ai-tags/1":
+            raise TagError("%s is not an ai-tags bundle" % path)
+        added = skipped = renamed = 0
+        for tag in data.get("tags") or []:
+            name = tag.get("name")
+            if not name:
+                continue
+            action = on_conflict
+            if self.find(name):
+                if ask is not None:
+                    action = ask(name)
+                if action == "keep":
+                    skipped += 1
+                    continue
+                if action == "rename":
+                    base, n = name, 2
+                    while self.find("%s %d" % (base, n)):
+                        n += 1
+                    tag = dict(tag, name="%s %d" % (base, n))
+                    renamed += 1
+            tag = {k: v for k, v in tag.items() if not k.startswith("_")}
+            _save_json(self._tag_path(tag["name"]), tag)
+            added += 1
+        for preset in data.get("presets") or []:
+            if preset.get("name") and not self.find_preset(preset["name"]):
+                _save_json(self._preset_path(preset["name"]), preset)
+                added += 1
+            else:
+                skipped += 1
+        return added, skipped, renamed
+
+
+def format_tag(tag):
+    if tag.get("_corrupt"):
+        return "%s  [CORRUPT: %s]" % (tag["name"], tag["_corrupt"])
+    bits = [tag["name"], "[%s]" % tag.get("category", "other")]
+    if tag.get("negative"):
+        bits.append("NEGATIVE")
+    if tag.get("locked"):
+        bits.append("LOCKED")
+    if float(tag.get("weight", 1.0)) != 1.0:
+        bits.append("x%s" % tag["weight"])
+    if tag.get("aliases"):
+        bits.append("aka " + ", ".join(tag["aliases"]))
+    line = " ".join(bits)
+    if tag.get("meaning"):
+        line += "\n    " + tag["meaning"]
+    return line
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="ai-tags", description=__doc__)
+    parser.add_argument("--root", help="tag root (default ~/ai/tags)")
+    sub = parser.add_subparsers(dest="cmd")
+    p = sub.add_parser("list"); p.add_argument("filter", nargs="?")
+    p.add_argument("--category", choices=CATEGORIES)
+    p = sub.add_parser("search"); p.add_argument("filter")
+    p = sub.add_parser("show"); p.add_argument("name")
+    p = sub.add_parser("add"); p.add_argument("name")
+    p.add_argument("--meaning", required=True)
+    p.add_argument("--category", default="other", choices=CATEGORIES)
+    p.add_argument("--alias", action="append", default=[])
+    p.add_argument("--weight", type=float, default=1.0)
+    p.add_argument("--negative", action="store_true")
+    p.add_argument("--lock", action="store_true")
+    p.add_argument("--force", action="store_true")
+    p = sub.add_parser("edit"); p.add_argument("name")
+    p.add_argument("--meaning"); p.add_argument("--category",
+                                                choices=CATEGORIES)
+    p.add_argument("--weight", type=float)
+    p.add_argument("--negative", action="store_true", default=None)
+    p.add_argument("--positive", action="store_false", dest="negative")
+    p.add_argument("--lock", action="store_true", default=None,
+                   dest="locked")
+    p.add_argument("--unlock", action="store_false", dest="locked")
+    p = sub.add_parser("delete"); p.add_argument("name")
+    p = sub.add_parser("resolve"); p.add_argument("text")
+    p = sub.add_parser("preset"); p.add_argument(
+        "action", choices=["list", "show", "save", "delete", "apply"])
+    p.add_argument("name", nargs="?"); p.add_argument("--tags", default="")
+    p.add_argument("--heat", choices=HEATS); p.add_argument("--voice")
+    p.add_argument("--dial", action="append", default=[])
+    p.add_argument("--force", action="store_true")
+    p = sub.add_parser("export"); p.add_argument("file")
+    p = sub.add_parser("import"); p.add_argument("file")
+    p.add_argument("--on-conflict", default="keep",
+                   choices=["keep", "rename", "replace"])
+    args = parser.parse_args(argv)
+    lib = TagLibrary(args.root)
+    try:
+        if args.cmd in (None, "list"):
+            rows = lib.search(getattr(args, "filter", None),
+                              getattr(args, "category", None))
+            for tag in rows:
+                print(format_tag(tag))
+            print("%d tag(s) in %s" % (len(rows), lib.root))
+        elif args.cmd == "search":
+            for tag in lib.search(args.filter):
+                print(format_tag(tag))
+        elif args.cmd == "show":
+            tag = lib.find(args.name)
+            if not tag:
+                raise TagError("no tag %r" % args.name)
+            print(format_tag(tag))
+        elif args.cmd == "add":
+            tag, warnings = lib.add(
+                args.name, args.meaning, args.category, args.alias,
+                args.weight, args.negative, args.lock, args.force)
+            for w in warnings:
+                print("warning: near-duplicate of existing tag %r" % w)
+            print("saved " + format_tag(tag))
+        elif args.cmd == "edit":
+            tag = lib.edit(args.name, meaning=args.meaning,
+                           category=args.category, weight=args.weight,
+                           negative=args.negative, locked=args.locked)
+            print("saved " + format_tag(tag))
+        elif args.cmd == "delete":
+            print("moved to trash: " + lib.delete(args.name))
+        elif args.cmd == "resolve":
+            lines, avoid, unknown = lib.resolve_text(args.text)
+            for line in lines:
+                print(line)
+            for line in avoid:
+                print("AVOID: " + line)
+            for name in unknown:
+                print("unknown tag %r (passed through; save it with: "
+                      "ai-tags add %r --meaning ...)" % (name, name))
+        elif args.cmd == "preset":
+            if args.action == "list":
+                for preset in lib.presets():
+                    print("%s  (%d tags%s)" % (
+                        preset["name"], len(preset.get("tags") or []),
+                        ", heat " + preset["heat"]
+                        if preset.get("heat") else ""))
+            elif args.action == "show":
+                preset = lib.find_preset(args.name)
+                if not preset:
+                    raise TagError("no preset %r" % args.name)
+                print(json.dumps(preset, indent=2))
+            elif args.action == "save":
+                dials = {}
+                for item in args.dial:
+                    if "=" in item:
+                        k, v = item.split("=", 1)
+                        dials[k.strip()] = v.strip()
+                preset = lib.save_preset(args.name, args.tags, args.heat,
+                                         args.voice, dials, args.force)
+                print("saved preset %s" % preset["name"])
+            elif args.action == "delete":
+                print("moved to trash: " + lib.delete_preset(args.name))
+            elif args.action == "apply":
+                print(json.dumps(lib.apply_preset(args.name), indent=2))
+        elif args.cmd == "export":
+            tags, presets = lib.export_bundle(args.file)
+            print("exported %d tags, %d presets to %s"
+                  % (tags, presets, args.file))
+        elif args.cmd == "import":
+            added, skipped, renamed = lib.import_bundle(
+                args.file, args.on_conflict)
+            print("imported %d, skipped %d, renamed %d"
+                  % (added, skipped, renamed))
+    except TagError as exc:
+        print("ai-tags: %s" % exc, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
