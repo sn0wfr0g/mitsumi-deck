@@ -273,8 +273,15 @@ def kv_mib(p, ctx):
 def needed_mib(p, ctx):
     return math.ceil(p["weights_mib"] + kv_mib(p, ctx) + HEADROOM_MIB)
 
+# Verified 2026-12-30 on selekta: this KoboldCpp build dies with
+# "unknown model architecture: 'gemma4'". Warn before loading.
+UNSUPPORTED_ARCH = {"gemma4": "KoboldCpp build does not support gemma4 "
+                      "(verified 2026-12-30); use Ollama or update KoboldCpp"}
+
 def show_plan(p):
     print(os.path.basename(p["path"]))
+    if p.get("arch") in UNSUPPORTED_ARCH:
+        print("  WARNING     " + UNSUPPORTED_ARCH[p["arch"]])
     print("  file        %.0f MiB" % p["weights_mib"])
     if p["fallback"]:
         print("  metadata    unreadable (%s)" % p["fallback"])

@@ -14,8 +14,8 @@ the project record. **Background prep only; nothing on selekta was touched.**
   quality ranking. No model here has been benchmarked on selekta.
 - Contexts are **nominal** (picker numbers). `ai-load` may auto-reduce a tier
   at load time if actual free VRAM is short; explicit contexts never shrink.
-- **Unverified architectures [record]:** whether Jimi's KoboldCpp build loads
-  Qwen3.5 and Gemma4 at all is not yet proven. That covers the six Qwen3.5
+- **Unverified architectures [record]:** Gemma4 VERIFIED UNSUPPORTED 2026-12-30 (KoboldCpp: unknown model
+  architecture 'gemma4', Castor-E4B load died). Qwen3.5 still unproven. That covers the six Qwen3.5
   files, Gemma4-12B, and the five Castor-E4B quants (Gemma4 per audit). First
   verified load removes the caveat; until then they are experiments, not
   defaults.
