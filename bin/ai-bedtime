@@ -3296,6 +3296,10 @@ def parse_heat_value(value):
     heat = normalize_heat(token)
     if heat:
         return heat
+    if token.split("/")[0] in ("max", "maximum", "full", "highest"):
+        return HEAT_LEVELS[-1]
+    if token.split("/")[0] in ("min", "minimum", "none", "off", "lowest"):
+        return HEAT_LEVELS[0]
     match = re.fullmatch(r"([0-4])(?:\s*/\s*4)?", token)
     if match:
         return HEAT_LEVELS[int(match.group(1))]
